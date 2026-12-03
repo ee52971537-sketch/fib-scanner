@@ -1,0 +1,245 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="color-scheme" content="light dark">
+<link rel="icon" href="data:,">
+<title>Fib 扫描看板</title>
+<style>
+:root {
+  --bg: #f8f9fa; --surface: #ffffff; --border: #dadce0; --border-soft: #e8eaed;
+  --text: #202124; --muted: #5f6368; --faint: #80868b;
+  --accent: #1a73e8; --accent-text: #ffffff; --green: #188038; --red: #d93025;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #131314; --surface: #1e1f20; --border: #3c4043; --border-soft: #2f3134;
+    --text: #e8eaed; --muted: #9aa0a6; --faint: #80868b;
+    --accent: #1a73e8; --accent-text: #ffffff; --green: #81c995; --red: #f28b82;
+  }
+}
+* { box-sizing: border-box; }
+body { margin: 0; font-family: -apple-system, "PingFang SC", "Microsoft YaHei", sans-serif; background: var(--bg); color: var(--text); }
+header { background: var(--surface); border-bottom: 1px solid var(--border); padding: 12px 16px; position: sticky; top: 0; z-index: 10; }
+.header-row { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; max-width: 1100px; margin: 0 auto; }
+h1 { font-size: 18px; margin: 0; }
+#btn-refresh { margin-left: auto; font-size: 14px; min-height: 36px; padding: 6px 18px; border-radius: 6px; border: 1px solid var(--accent); background: var(--accent); color: var(--accent-text); cursor: pointer; }
+#btn-refresh:disabled { opacity: .5; cursor: default; }
+.meta { font-size: 12px; color: var(--muted); margin-top: 8px; max-width: 1100px; margin-left: auto; margin-right: auto; }
+.meta span { margin-right: 12px; }
+.meta .err { color: var(--red); }
+main { padding: 12px 16px 32px; max-width: 1100px; margin: 0 auto; }
+.coin { background: var(--surface); border: 1px solid var(--border); border-radius: 10px; padding: 12px; margin-bottom: 16px; }
+.coin-head { display: flex; flex-wrap: wrap; gap: 8px; align-items: baseline; margin-bottom: 10px; }
+.coin-sym { font-size: 18px; font-weight: 700; }
+.coin-inst { font-size: 13px; color: var(--muted); }
+.coin-price { font-size: 16px; font-weight: 700; margin-left: auto; }
+.coin-err { color: var(--red); font-size: 14px; padding: 8px 0; }
+.tf-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(300px, 1fr)); gap: 10px; }
+@media (max-width: 360px) { .tf-grid { grid-template-columns: 1fr; } }
+.tf-card { border: 1px solid var(--border-soft); border-radius: 8px; padding: 10px 12px; background: var(--surface); }
+.tf-name { font-size: 13px; font-weight: 700; color: var(--muted); margin-bottom: 6px; }
+.fw-line { font-size: 16px; margin-bottom: 4px; }
+.profit { font-size: 13px; margin-bottom: 4px; }
+.touch { font-size: 13px; color: var(--green); margin-bottom: 6px; }
+.tf-empty { font-size: 15px; color: var(--faint); padding: 6px 0; }
+.tf-note { font-size: 12px; color: var(--faint); }
+.path-chart { width: 100%; height: 120px; display: block; margin: 4px 0; }
+.osc-row { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; font-size: 13px; border-top: 1px solid var(--border-soft); padding-top: 8px; margin-top: 4px; }
+.osc-sep { color: var(--border); }
+.osc-badge { color: #fff; border-radius: 4px; padding: 1px 6px; font-weight: 700; }
+footer { max-width: 1100px; margin: 0 auto; padding: 0 16px 24px; font-size: 12px; color: var(--faint); }
+</style>
+</head>
+<body>
+<header>
+  <div class="header-row">
+    <h1>Fib 扫描看板</h1>
+    <button id="btn-refresh" type="button">刷新</button>
+  </div>
+  <div class="meta"><span id="last-updated">正在加载…</span><span id="source-line"></span><span id="status-line"></span></div>
+</header>
+<main id="board"><div class="coin-err">正在读取快照…</div></main>
+<footer>1d 数据与图上可能有出入，以图上为准。框架只看 78.6% / 61.8% / 50% 三档，盈利空间写死：最大到 23.6%，最小到第一反弹目标。</footer>
+<script>
+"use strict";
+function esc(s) {
+  return String(s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/\"/g, "&quot;");
+}
+function fmtPct(p) {
+  if (p === null || p === undefined || Number.isNaN(p)) return "—";
+  return (p * 100).toFixed(2) + "%";
+}
+function fmtPrice(n) {
+  if (n === null || n === undefined || Number.isNaN(n)) return "—";
+  return n.toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+}
+function pad2(n) { return String(n).padStart(2, "0"); }
+function fmtTime(d) {
+  return d.getFullYear() + "-" + pad2(d.getMonth() + 1) + "-" + pad2(d.getDate()) + " " +
+    pad2(d.getHours()) + ":" + pad2(d.getMinutes()) + ":" + pad2(d.getSeconds());
+}
+function fmtClock(iso) {
+  if (!iso) return "";
+  var d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return "";
+  return pad2(d.getHours()) + ":" + pad2(d.getMinutes()) + ":" + pad2(d.getSeconds());
+}
+
+function svgPathChart(sw) {
+  var path = sw.path || [];
+  var levels = sw.levels || [];
+  if (!path.length) return "";
+  var W = 320, H = 120, PL = 4, PR = 4, PT = 8, PB = 8;
+  var ymin = Infinity, ymax = -Infinity, i, lv, pt;
+  for (i = 0; i < levels.length; i++) { lv = levels[i]; if (lv.price < ymin) ymin = lv.price; if (lv.price > ymax) ymax = lv.price; }
+  for (i = 0; i < path.length; i++) { pt = path[i]; if (pt[1] < ymin) ymin = pt[1]; if (pt[1] > ymax) ymax = pt[1]; }
+  if (!(ymax > ymin)) { ymax = ymin + 1; }
+  var pad = (ymax - ymin) * 0.06;
+  ymin -= pad; ymax += pad;
+  var n = path.length;
+  function X(i) { return n === 1 ? W / 2 : PL + i * (W - PL - PR) / (n - 1); }
+  function Y(p) { return PT + (ymax - p) / (ymax - ymin) * (H - PT - PB); }
+  var s = '<svg viewBox="0 0 ' + W + ' ' + H + '" class="path-chart" preserveAspectRatio="none" aria-hidden="true">';
+  for (i = 0; i < levels.length; i++) {
+    lv = levels[i];
+    var y = Y(lv.price).toFixed(1);
+    var isFw = lv.name === sw.deepest_level;
+    s += '<line x1="0" y1="' + y + '" x2="' + W + '" y2="' + y + '" stroke="' +
+      (isFw ? "#188038" : "#dadce0") + '" stroke-width="' + (isFw ? 1.2 : 0.7) + '" stroke-dasharray="4 3"/>';
+    s += '<text x="2" y="' + (parseFloat(y) - 2).toFixed(1) + '" text-anchor="start" font-size="8" fill="' +
+      (isFw ? "#188038" : "#9aa0a6") + '">' + esc(lv.name) + '</text>';
+  }
+  var pts = path.map(function (p, i) { return X(i).toFixed(1) + "," + Y(p[1]).toFixed(1); }).join(" ");
+  s += '<polyline points="' + pts + '" fill="none" stroke="#1a73e8" stroke-width="1.5"/>';
+  s += '<circle cx="' + X(0).toFixed(1) + '" cy="' + Y(path[0][1]).toFixed(1) + '" r="3" fill="#1a73e8"/>';
+  var fwPrice = sw.deepest_level_price, farPrice = sw.farthest_level_price;
+  if (farPrice !== undefined && fwPrice !== undefined && farPrice !== fwPrice) {
+    var idx = 0, ext = path[0][1];
+    for (i = 1; i < n; i++) {
+      if (farPrice > fwPrice ? path[i][1] > ext : path[i][1] < ext) { ext = path[i][1]; idx = i; }
+    }
+    s += '<circle cx="' + X(idx).toFixed(1) + '" cy="' + Y(ext).toFixed(1) + '" r="3" fill="#f29900"/>';
+  }
+  s += '<circle cx="' + X(n - 1).toFixed(1) + '" cy="' + Y(path[n - 1][1]).toFixed(1) + '" r="3" fill="#d93025"/>';
+  s += "</svg>";
+  return s;
+}
+
+function oscRowHtml(osc) {
+  if (!osc) return "";
+  function badge(txt, color) {
+    return '<span class="osc-badge" style="background:' + color + '">' + esc(txt) + "</span>";
+  }
+  var sigHtml = '<span class="osc-item">震荡波 <b style="color:' + osc.sig_color + '">' +
+    osc.sig.toFixed(2) + " " + esc(osc.sig_state) + "</b></span>";
+  var rsiHtml = '<span class="osc-item">RSI 均线 <b style="color:' + osc.rsi_color + '">' +
+    osc.rsi_ma.toFixed(2) + " " + esc(osc.rsi_state) + "</b></span>";
+  var flowInner = osc.flow_badge
+    ? badge(osc.flow_state, osc.flow_color)
+    : '<b style="color:' + osc.flow_color + '">' + esc(osc.flow_state) + "</b>";
+  var flowHtml = '<span class="osc-item">资金流 ' + flowInner + "</span>";
+  return '<div class="osc-row">' + sigHtml + '<span class="osc-sep">|</span>' +
+    rsiHtml + '<span class="osc-sep">|</span>' + flowHtml + "</div>";
+}
+
+function tfCardHtml(tfEntry) {
+  var tf = tfEntry.tf;
+  var inner = '<div class="tf-name">' + esc(tf) + "</div>";
+  if (tfEntry.status === "warming_up") {
+    inner += '<div class="tf-empty">摆动未确认</div>';
+    if (tfEntry.reason) inner += '<div class="tf-note">' + esc(tfEntry.reason) + "</div>";
+  } else if (tfEntry.status && tfEntry.status !== "ok") {
+    inner += '<div class="tf-empty">数据异常</div>';
+    if (tfEntry.reason) inner += '<div class="tf-note">' + esc(tfEntry.reason) + "</div>";
+  } else if (!tfEntry.swing) {
+    inner += '<div class="tf-empty">暂无框架</div>';
+  } else {
+    var sw = tfEntry.swing;
+    inner += '<div class="fw-line">框架 <b>' + esc(sw.deepest_level) + "</b> · " + fmtPrice(sw.deepest_level_price) + "</div>";
+    inner += '<div class="profit">盈利 最大 ' + fmtPct(sw.profit_max_pct) + " · 最小 " + fmtPct(sw.profit_min_pct) + "</div>";
+    inner += '<div class="touch">' + (sw.framework_touched
+      ? "已触碰 ×" + sw.framework_touch_count + "次"
+      : "未触碰") + "</div>";
+    inner += svgPathChart({ path: sw.path, levels: tfEntry.levels || [], deepest_level: sw.deepest_level,
+      deepest_level_price: sw.deepest_level_price, farthest_level_price: sw.farthest_level_price });
+    if (sw.osc_status) inner += oscRowHtml(sw.osc_status);
+  }
+  return '<div class="tf-card">' + inner + "</div>";
+}
+
+function coinSectionHtml(symEntry) {
+  var head = '<div class="coin-head"><span class="coin-sym">' + esc(symEntry.symbol) + "</span>" +
+    '<span class="coin-inst">' + esc(symEntry.instId) + " · " + esc(symEntry.exchange) + " · " +
+    esc(symEntry.instrument_type) + "</span>" +
+    '<span class="coin-price">' + fmtPrice(symEntry.price) + "</span></div>";
+  if (symEntry.status && symEntry.status !== "ok") {
+    return '<section class="coin">' + head + '<div class="coin-err">该币种数据异常，下轮扫描后恢复。</div></section>';
+  }
+  var cards = (symEntry.timeframes || []).map(tfCardHtml).join("");
+  return '<section class="coin">' + head + '<div class="tf-grid">' + cards + "</div></section>";
+}
+
+function renderSnapshot(snap) {
+  var board = document.getElementById("board");
+  var symbols = snap.symbols || [];
+  if (!symbols.length) {
+    board.innerHTML = '<div class="coin-err">快照里暂时没有币种数据。</div>';
+  } else {
+    board.innerHTML = symbols.map(coinSectionHtml).join("");
+  }
+  var updated = document.getElementById("last-updated");
+  var gen = snap.generated_at ? new Date(snap.generated_at) : null;
+  updated.textContent = gen && !Number.isNaN(gen.getTime())
+    ? "更新于 " + fmtTime(gen) : "更新时间未知";
+  var src = document.getElementById("source-line");
+  var ds = snap.datasource || {};
+  src.textContent = ds.display_name ? "数据源 " + ds.display_name : "";
+  var status = document.getElementById("status-line");
+  var sc = snap.scanner || {};
+  var parts = [];
+  if (sc.next_check) parts.push("下次扫描 " + fmtClock(sc.next_check));
+  if (sc.status && sc.status !== "ok") parts.push("扫描器状态：" + sc.status);
+  if (sc.last_error) parts.push("上轮错误：" + sc.last_error);
+  status.textContent = parts.join(" · ");
+  status.className = sc.last_error ? "err" : "";
+}
+
+var hasRendered = false;
+function fetchJson(url) {
+  return fetch(url, { cache: "no-store" }).then(function (r) {
+    if (!r.ok) throw new Error("HTTP " + r.status);
+    return r.json();
+  });
+}
+function loadSnapshot() {
+  var btn = document.getElementById("btn-refresh");
+  btn.disabled = true;
+  // Primary: the snapshot next to this page (serv00 layout).
+  // Fallback: the copy bundled with the Muse preview of this page.
+  return fetchJson("dashboard_snapshot.json")
+    .catch(function () { return fetchJson("assets/dashboard_snapshot.json"); })
+    .then(function (snap) {
+      renderSnapshot(snap);
+      hasRendered = true;
+    })
+    .catch(function (err) {
+      var status = document.getElementById("status-line");
+      status.textContent = "读不到 dashboard_snapshot.json（" + err.message + "），请确认它和本页在同一目录、扫描器在运行。";
+      status.className = "err";
+      if (!hasRendered) {
+        document.getElementById("board").innerHTML =
+          '<div class="coin-err">快照还没读到，点右上角“刷新”重试。</div>';
+        document.getElementById("last-updated").textContent = "尚未加载";
+      }
+    })
+    .then(function () { btn.disabled = false; });
+}
+
+document.getElementById("btn-refresh").addEventListener("click", loadSnapshot);
+loadSnapshot();
+setInterval(loadSnapshot, 5 * 60 * 1000);
+</script>
+</body>
+</html>

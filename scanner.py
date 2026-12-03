@@ -1,0 +1,1435 @@
+#!/usr/bin/env python3
+"""Fib scanner for Liu's Fibonacci opportunity scanner.
+
+Pure Python 3 standard library only (urllib, json, time, os, datetime).
+Contract: ~/workspace/goals/openmarket-fibonacci-retracement-drawing/
+         hidden_files/fib-scanner/CONTRACT.md
+
+  python3 scanner.py --once     one poll cycle then exit (production path,
+                                    a hook calls this every 5 min)
+  python3 scanner.py --loop     repeat every 300 s
+  python3 scanner.py --dry-run  fetch + compute + print only, write NO files
+  (extra, test-only) --base-dir DIR  use DIR instead of the script directory
+
+No trading, no orders, no keys. Data sources are pluggable adapters
+(OKX swap/spot now; any market later — crypto exchanges, US stocks,
+A-shares); public APIs only, no keys.
+"""
+import argparse
+import json
+import os
+import sys
+import time
+import urllib.error
+import urllib.request
+from datetime import datetime, timedelta, timezone
+
+# Oscillator/RSI status (Lux Matrix + RSI Primed, verified replication in
+# osc.py). The scanner passes bars in; osc.py never fetches or touches
+# state files.
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import osc as osc_mod
+
+OKX_CANDLES_URL = "https://www.okx.com/api/v5/market/candles"
+OKX_HISTORY_CANDLES_URL = "https://www.okx.com/api/v5/market/history-candles"
+OKX_INSTRUMENTS_URL = "https://www.okx.com/api/v5/public/instruments"
+LOOKBACK = 50
+MIN_BARS = 101
+POLL_INTERVAL_SECS = 300
+CYCLE_TIMEOUT_SECS = 240
+HTTP_TIMEOUT_SECS = 15
+MAX_OPPORTUNITIES = 200
+LOG_MAX_LINES = 1000
+# Deep fetch for synthesis sources (15m/1H): 900 source bars -> 300
+# synthesized bars, so 45m/3h both contain swing flips in-window.
+# The source TF's OWN Fib still uses only the last 360 bars (unchanged
+# window -> its levels/swing_id do not change, no re-alerts).
+SYNTH_SOURCE_FETCH = 900
+SYNTH_SOURCE_WINDOW = 360
+# Oscillator status (Liu 2026-12-03 17:14 approved the v4 demo): per
+# framework timeframe, computed from the same bars as the Fib (v4 demo
+# parity). Non-1w TFs use the last OSC_WINDOW bars — the warmup test
+# 2026-12-03 (/tmp/test_warmup.py) showed sig/flow/bull/bear are
+# identical at 300/600/1200 bars on every TF, while the RSI MA ma_len
+# mode flips on some TFs (BTC 30m 24->5, ETH 2h 6->5, BTC 2h 5->4->3)
+# moving rsi_ma by up to ~4.7 points — but the 超买/超卖/正常 state never
+# flipped in any tested case, and 300 bars reproduces the approved demo
+# exactly, so 300 stays. 1w is different: it needs UTC-aligned weeks with
+# FULL history (see weekly cache below); 150 weeks even flips the BTC 1w
+# RSI state (43.16 正常 vs 27.47 超卖 at full history).
+OSC_WINDOW = 300
+# Weekly-cache backfill: history-candles pages (100 bars each) fetched per
+# cycle while the cache is incomplete (~24 weeks per cycle at 40 pages).
+WEEKLY_BACKFILL_PAGES_PER_CYCLE = 40
+WEEKLY_BACKFILL_PAGE_SLEEP_SECS = 0.15
+
+CST = timezone(timedelta(hours=8))  # Asia/Shanghai, no DST
+
+# tf -> (OKX native bar or None if synthesized, period ms, synthesis source tf)
+TIMEFRAMES = [
+    ("5m",  "5m",  5 * 60 * 1000, None),
+    ("15m", "15m", 15 * 60 * 1000, None),
+    ("30m", "30m", 30 * 60 * 1000, None),
+    ("45m", None,  45 * 60 * 1000, "15m"),
+    ("1h",  "1H",  60 * 60 * 1000, None),
+    ("2h",  "2H",  2 * 60 * 60 * 1000, None),
+    ("3h",  None,  3 * 60 * 60 * 1000, "1h"),
+    ("4h",  "4H",  4 * 60 * 60 * 1000, None),
+    ("1d",  "1D",  24 * 60 * 60 * 1000, None),
+    ("1w",  "1W",  7 * 24 * 60 * 60 * 1000, None),
+    ("1M",  "1M",  30 * 24 * 60 * 60 * 1000, None),  # month length varies;
+    # 1M period ms is only used for xFuture (not surfaced); 30d is the estimate.
+]
+TF_MS = {tf: ms for tf, _, ms, _ in TIMEFRAMES}
+NATIVE_BAR = {tf: bar for tf, bar, _, _ in TIMEFRAMES if bar}
+SYNTH_SOURCE = {tf: src for tf, _, _, src in TIMEFRAMES if src}
+
+LEVEL_NAMES = ["78.6%", "61.8%", "50%", "38.2%", "23.6%"]
+# reverse=ON: level name -> factor applied to span from the start anchor
+LEVEL_FACTORS = {"78.6%": 0.236, "61.8%": 0.382, "50%": 0.5,
+                 "38.2%": 0.618, "23.6%": 0.764}
+# Focus levels Liu watches (rebound likely -> profit space). Shown first on
+# the dashboard; 38.2%/23.6% are kept but moved to the back.
+FOCUS_LEVELS = ["50%", "61.8%", "78.6%"]
+# First rebound target per level (Liu's retracement method, from the
+# indicator). 23.6% is the final boundary: no further target.
+FIRST_TARGET = {"78.6%": "50%", "61.8%": "38.2%", "50%": "23.6%",
+                "38.2%": "23.6%", "23.6%": None}
+# Label depth ordering (Liu 2026-12-03: touches within one swing are
+# SEQUENTIAL, not independent). Deepest = largest retracement label.
+# 78.6% is deepest, 23.6% is shallowest (final boundary). A touch of a
+# SHALLower label during the rebound is REALIZATION of the earlier deep
+# touch, NOT a new opportunity. Only a touch of a DEEPER label is new.
+DEPTH_RANK = {"78.6%": 5, "61.8%": 4, "50%": 3, "38.2%": 2, "23.6%": 1}
+# Realization bands for opportunities (fraction of the move from touch
+# price to the max target, 23.6%, already covered by the current price).
+# >=0.80 "almost" = mostly done, NOT a fresh entry (Liu: entering after
+# price already moved ~80% risks immediate reversal).
+REALIZED_FRESH_MAX = 0.25
+REALIZED_ALMOST_MIN = 0.80
+
+# ---------------------------------------------------------------- helpers
+
+def now_iso():
+    return datetime.now(CST).isoformat(timespec="seconds")
+
+
+def iso_from_ts_ms(ts_ms):
+    return datetime.fromtimestamp(ts_ms / 1000.0, tz=CST).isoformat(timespec="seconds")
+
+
+def log_line(base_dir, msg):
+    line = "%s %s" % (now_iso(), msg)
+    print(line, flush=True)
+    path = os.path.join(base_dir, "scanner.log")
+    try:
+        with open(path, "a", encoding="utf-8") as f:
+            f.write(line + "\n")
+        # truncate to last LOG_MAX_LINES lines
+        with open(path, "r", encoding="utf-8") as f:
+            lines = f.readlines()
+        if len(lines) > LOG_MAX_LINES:
+            with open(path, "w", encoding="utf-8") as f:
+                f.writelines(lines[-LOG_MAX_LINES:])
+    except OSError:
+        pass
+
+
+def atomic_write(path, text):
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        f.write(text)
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(tmp, path)
+
+
+def normalize_symbol(raw, adapter=None):
+    """Bare base -> (base, inst_id) per the ACTIVE adapter: 'BTC' ->
+    ('BTC', 'BTC-USDT-SWAP') on okx-swap, ('BTC', 'BTC-USDT') on okx-spot.
+    An explicit '-SWAP' suffix stays a swap id; a '-USDT' suffix means the
+    swap on the swap source, the pair itself on the spot source.
+    The scanner follows Liu's chart, which is the OKX USDT perpetual swap
+    (e.g. ETH-USDT-SWAP), NOT spot, when the source is okx-swap. Spot and
+    swap differ by the basis and their wicks differ, which shifts Fib
+    levels enough to flip marginal touches (OKX 15m 61.8% vs spot 50%,
+    Liu 2026-12-03)."""
+    ad = adapter or ADAPTERS[DEFAULT_SOURCE]
+    s = str(raw).strip().upper()
+    if s.endswith("-SWAP"):
+        return s.split("-")[0], s
+    if s.endswith("-USDT"):
+        base = s.split("-")[0]
+        if ad["id"] == "okx-swap":
+            return base, s + "-SWAP"
+        return base, s
+    base = s.split("-")[0]
+    return base, ad["inst_id_for"](base)
+
+
+# ---------------------------------------------------------------- data sources
+# Generic adapter interface (Liu 2026-12-03 15:04): the scanner must be able
+# to take ANY market later — crypto exchanges, US stocks (Yahoo), A-shares
+# (Sina/Tencent) — without touching the Fib computation. Every adapter
+# exposes the same contract and returns standard OHLC bars; compute_fib /
+# swing_state_from_bars only consume bars and never know the source.
+# Adapter fields:
+#   id: stable id, e.g. "okx-swap"
+#   exchange: e.g. "OKX" (shown on the dashboard)
+#   instrument_type: e.g. "永续合约" / "现货" (shown on the dashboard)
+#   display_name: e.g. "OKX 永续合约" (dashboard header)
+#   inst_id_for(base): base symbol ("BTC") -> instrument id ("BTC-USDT-SWAP")
+#   fetch_bars(inst_id, bar, target_count): ascending
+#       [{ts, open, high, low, close, vol}]
+#   validate(base): True if the instrument exists on this source (addcoin)
+# Only OKX adapters are built now. Binance is HTTP 451-blocked from this
+# VM (restricted location, verified 2026-12-03 15:01) and cannot be tested
+# here — add it later as another adapter, no Fib changes needed.
+
+
+def okx_instrument_exists(inst_type, inst_id):
+    """True if OKX lists inst_id under inst_type (SWAP/SPOT). Public,
+    no key. Used by the dashboard's add-coin validation."""
+    url = "%s?instType=%s&instId=%s" % (OKX_INSTRUMENTS_URL, inst_type, inst_id)
+    req = urllib.request.Request(url, headers={"User-Agent": "fib-scanner/1.0"})
+    try:
+        with urllib.request.urlopen(req, timeout=HTTP_TIMEOUT_SECS) as resp:
+            payload = json.loads(resp.read().decode("utf-8"))
+    except (urllib.error.URLError, TimeoutError, OSError, ValueError):
+        return False
+    return payload.get("code") == "0" and bool(payload.get("data"))
+
+
+ADAPTERS = {
+    "okx-swap": {
+        "id": "okx-swap",
+        "exchange": "OKX",
+        "instrument_type": "永续合约",
+        "display_name": "OKX 永续合约",
+        "inst_id_for": lambda base: "%s-USDT-SWAP" % base,
+        "fetch_bars": lambda inst_id, bar, target_count=300: (
+            okx_fetch_bars(inst_id, bar, target_count)),
+        "validate": lambda base: okx_instrument_exists(
+            "SWAP", "%s-USDT-SWAP" % base),
+    },
+    "okx-spot": {
+        "id": "okx-spot",
+        "exchange": "OKX",
+        "instrument_type": "现货",
+        "display_name": "OKX 现货",
+        "inst_id_for": lambda base: "%s-USDT" % base,
+        "fetch_bars": lambda inst_id, bar, target_count=300: (
+            okx_fetch_bars(inst_id, bar, target_count)),
+        "validate": lambda base: okx_instrument_exists(
+            "SPOT", "%s-USDT" % base),
+    },
+}
+DEFAULT_SOURCE = "okx-swap"
+
+
+def get_adapter(source_id):
+    """Adapter dict for source_id; unknown/missing -> default okx-swap."""
+    return ADAPTERS.get(source_id) or ADAPTERS[DEFAULT_SOURCE]
+
+
+def load_datasource(base_dir):
+    """Active source id from datasource.json; missing/invalid -> default.
+    Written by the dashboard's set-source action; read fresh every cycle."""
+    cfg = load_json(os.path.join(base_dir, "datasource.json"), None)
+    if isinstance(cfg, dict) and cfg.get("source") in ADAPTERS:
+        return cfg["source"]
+    return DEFAULT_SOURCE
+
+
+# ---------------------------------------------------------------- OKX fetch
+
+def okx_fetch_page(inst_id, bar, limit=300, after=None):
+    """One OKX candles request. Returns list of raw rows (newest first).
+    NOTE: OKX pagination is counter-intuitive here — verified live 2026-12-03:
+    `after=<ts>` returns bars OLDER than ts (next page backwards in time),
+    while `before=<ts>` returns bars NEWER than ts. So older pages use `after`."""
+    url = "%s?instId=%s&bar=%s&limit=%d" % (OKX_CANDLES_URL, inst_id, bar, limit)
+    if after is not None:
+        url += "&after=%d" % after
+    req = urllib.request.Request(url, headers={"User-Agent": "fib-scanner/1.0"})
+    last_err = None
+    for _ in range(2):  # one retry on transient failure
+        try:
+            with urllib.request.urlopen(req, timeout=HTTP_TIMEOUT_SECS) as resp:
+                payload = json.loads(resp.read().decode("utf-8"))
+            break
+        except (urllib.error.URLError, TimeoutError, OSError, ValueError) as e:
+            last_err = e
+            time.sleep(1)
+    else:
+        raise RuntimeError("OKX request failed for %s %s: %s" % (inst_id, bar, last_err))
+    if payload.get("code") != "0":
+        raise RuntimeError("OKX error for %s %s: code=%s msg=%s"
+                           % (inst_id, bar, payload.get("code"), payload.get("msg")))
+    data = payload.get("data") or []
+    return data
+
+
+def parse_bars(rows):
+    """Raw OKX rows (newest first) -> ascending list of dicts."""
+    bars = []
+    for r in rows:
+        try:
+            bars.append({
+                "ts": int(r[0]),
+                "open": float(r[1]), "high": float(r[2]),
+                "low": float(r[3]), "close": float(r[4]),
+                "vol": float(r[5]),
+            })
+        except (ValueError, TypeError, IndexError):
+            continue
+    bars.sort(key=lambda b: b["ts"])
+    # dedupe by ts (pagination overlap), keep newest-first row's values on clash
+    seen = {}
+    for b in bars:
+        seen[b["ts"]] = b
+    return [seen[k] for k in sorted(seen)]
+
+
+def okx_fetch_bars(inst_id, bar, target_count=300):
+    """Fetch `target_count` newest bars ascending. Paginates with `after`
+    (OKX's backwards-page param, see okx_fetch_page) when target_count > 300
+    (needed for synthesis sources). This is the OKX adapters' fetch_bars;
+    other adapters implement the same signature and return the same
+    ascending [{ts, open, high, low, close, vol}] shape."""
+    rows = okx_fetch_page(inst_id, bar, limit=300)
+    bars = parse_bars(rows)
+    while len(bars) < target_count and bars:
+        oldest_ts = bars[0]["ts"]
+        more = okx_fetch_page(inst_id, bar, limit=300, after=oldest_ts)
+        if not more:
+            break
+        new_bars = parse_bars(more)
+        if not new_bars or new_bars[-1]["ts"] >= oldest_ts:
+            break
+        merged = {b["ts"]: b for b in new_bars + bars}
+        bars = [merged[k] for k in sorted(merged)]
+    return bars[-target_count:] if len(bars) > target_count else bars
+
+
+# ---------------------------------------------------------------- UTC-week cache (oscillator 1w)
+# The 1w oscillator values are only correct on UTC-aligned weekly bars
+# with FULL history (Liu 2026-12-03: OKX native 1W aligns to Beijing time
+# — Sunday 16:00 UTC open — while his chart's 1W aligns to UTC, Monday
+# 00:00 UTC; zero overlapping timestamps, so native 1W gives wrong values:
+# bull avg 3.21 vs chart 8.09. Bull avg needs ~120 weeks warmup; the RSI
+# MA ma_len mode needs full history — 181w gave mode 24 / RSI MA 40.40
+# vs chart 30.33, full 363w gives mode 10 / 30.32).
+# The stateless 5-min scanner cannot rebuild full-history weeklies every
+# cycle, so they live in a cache file per (source, coin):
+#   weekly_cache_<source>_<coin>.json
+#   {"source", "inst_id", "coin", "complete", "weeks": [...], "updated_at"}
+# weeks are ascending UTC-week bars (Monday 00:00 UTC ts). complete=True
+# means OKX history is exhausted (a probe page older than the first week
+# returned nothing). Incremental update each cycle: fetch the newest 300
+# 1h bars (1 request), re-aggregate, merge by ts (refreshes the forming
+# week, finalizes the previous one on rollover). Backfill: while the cache
+# is incomplete, fetch up to WEEKLY_BACKFILL_PAGES_PER_CYCLE pages of
+# history-candles older than the oldest cached week per cycle and prepend.
+# Until complete, the 1w osc_status is OMITTED (never shown from truncated
+# history — 150 weeks even flips the BTC 1w RSI state). A source switch or
+# a new coin starts an empty cache (cold start, backfill only, never
+# alerts — osc never alerts at all). Cache files are ~50KB; atomic writes.
+
+def weekly_cache_path(base_dir, source_id, coin):
+    return os.path.join(base_dir, "weekly_cache_%s_%s.json"
+                        % (source_id, coin))
+
+
+def load_weekly_cache(base_dir, source_id, coin):
+    data = load_json(weekly_cache_path(base_dir, source_id, coin), None)
+    if isinstance(data, dict) and isinstance(data.get("weeks"), list):
+        return data
+    return None
+
+
+def save_weekly_cache(base_dir, source_id, coin, cache):
+    cache["updated_at"] = now_iso()
+    atomic_write(weekly_cache_path(base_dir, source_id, coin),
+                 json.dumps(cache, ensure_ascii=False, indent=1))
+
+
+def okx_history_candles_page(inst_id, bar, limit, after):
+    """One /market/history-candles request (older data than `after`).
+    OKX history-candles caps limit at 100. Returns raw rows (newest first)."""
+    url = ("%s?instId=%s&bar=%s&limit=%d&after=%d"
+           % (OKX_HISTORY_CANDLES_URL, inst_id, bar, limit, after))
+    req = urllib.request.Request(url, headers={"User-Agent": "fib-scanner/1.0"})
+    last_err = None
+    for _ in range(2):
+        try:
+            with urllib.request.urlopen(req, timeout=HTTP_TIMEOUT_SECS) as resp:
+                payload = json.loads(resp.read().decode("utf-8"))
+            break
+        except (urllib.error.URLError, TimeoutError, OSError, ValueError) as e:
+            last_err = e
+            time.sleep(1)
+    else:
+        raise RuntimeError("OKX history-candles failed for %s %s: %s"
+                           % (inst_id, bar, last_err))
+    if payload.get("code") != "0":
+        raise RuntimeError("OKX history error for %s %s: code=%s msg=%s"
+                           % (inst_id, bar, payload.get("code"),
+                              payload.get("msg")))
+    return payload.get("data") or []
+
+
+def refresh_weekly_cache(base_dir, adapter, symbol, inst_id, source_id,
+                         log):
+    """Update the UTC-week cache for one coin; return (weeks, complete).
+    Never raises — on any failure returns the previously cached weeks
+    (possibly None) so the cycle continues; the 1w status is skipped
+    when there are no usable weeks. Backfill runs only for OKX adapters
+    (history-candles is an OKX endpoint); other adapters get the
+    incremental path only and stay incomplete."""
+    cache = load_weekly_cache(base_dir, source_id, symbol)
+    if cache is None:
+        cache = {"source": source_id, "inst_id": inst_id, "coin": symbol,
+                 "complete": False, "weeks": []}
+    weeks = cache.get("weeks") or []
+    complete = bool(cache.get("complete"))
+    try:
+        # --- incremental: newest 300 1h bars -> re-aggregate -> merge ---
+        fresh_1h = adapter["fetch_bars"](inst_id, "1H", 300)
+        if fresh_1h:
+            new_weeks = osc_mod.aggregate_utc_weeks(fresh_1h)
+            if new_weeks:
+                # gap check: fresh data must reach back to (or overlap)
+                # the cached weeks; otherwise weeks are missing between
+                # the cache and the fresh window (scanner was down > 12d).
+                if weeks and new_weeks[0]["ts"] > weeks[-1]["ts"] + osc_mod.WEEK_MS:
+                    log("WARN weekly %s: gap between cache (last %s) and "
+                        "fresh 1h (first week %s); filling with history "
+                        "pages" % (symbol,
+                                   iso_from_ts_ms(weeks[-1]["ts"]),
+                                   iso_from_ts_ms(new_weeks[0]["ts"])))
+                    cursor = new_weeks[0]["ts"]
+                    for _ in range(20):
+                        rows = okx_history_candles_page(
+                            inst_id, "1H", 100, cursor)
+                        if not rows:
+                            break
+                        old = parse_bars(rows)
+                        if not old or old[-1]["ts"] >= cursor:
+                            break
+                        fill = osc_mod.aggregate_utc_weeks(old)
+                        merged = {w["ts"]: w for w in weeks}
+                        for w in fill:
+                            merged[w["ts"]] = w
+                        weeks = [merged[k] for k in sorted(merged)]
+                        cursor = old[0]["ts"]
+                        if old[0]["ts"] <= weeks[0]["ts"]:
+                            break
+                        time.sleep(WEEKLY_BACKFILL_PAGE_SLEEP_SECS)
+                merged = {w["ts"]: w for w in weeks}
+                for w in new_weeks:
+                    merged[w["ts"]] = w
+                weeks = [merged[k] for k in sorted(merged)]
+        # --- backfill: older pages while incomplete (OKX only) ---
+        if not complete and adapter["id"].startswith("okx-"):
+            oldest = weeks[0]["ts"] if weeks else int(time.time() * 1000)
+            cursor = oldest
+            fetched_any = False
+            for _ in range(WEEKLY_BACKFILL_PAGES_PER_CYCLE):
+                rows = okx_history_candles_page(inst_id, "1H", 100, cursor)
+                if not rows:
+                    complete = True
+                    log("weekly %s: history exhausted, cache complete "
+                        "(%d weeks)" % (symbol, len(weeks)))
+                    break
+                fetched_any = True
+                old = parse_bars(rows)
+                if not old:
+                    break
+                fill = [w for w in osc_mod.aggregate_utc_weeks(old)
+                        if w["ts"] < oldest]
+                if fill:
+                    merged = {w["ts"]: w for w in fill + weeks}
+                    weeks = [merged[k] for k in sorted(merged)]
+                    oldest = weeks[0]["ts"]
+                new_cursor = old[0]["ts"]
+                if new_cursor >= cursor:
+                    break
+                cursor = new_cursor
+                time.sleep(WEEKLY_BACKFILL_PAGE_SLEEP_SECS)
+            if fetched_any and not complete:
+                log("weekly %s: backfill in progress (%d weeks so far, "
+                    "oldest %s)" % (symbol, len(weeks),
+                                    iso_from_ts_ms(weeks[0]["ts"])))
+        cache["weeks"] = weeks
+        cache["complete"] = complete
+        save_weekly_cache(base_dir, source_id, symbol, cache)
+    except Exception as e:  # cache failure must never break the cycle
+        log("WARN weekly %s: refresh failed (%s); using cached %d weeks, "
+            "complete=%s" % (symbol, e, len(weeks), complete))
+    return weeks, complete
+
+
+# ---------------------------------------------------------------- synthesis
+
+def aggregate_bars(source_bars, period_ms):
+    """Aggregate ascending source bars into `period_ms` bars, aligned to UTC
+    period boundaries. open=first open, high=max, low=min, close=last close,
+    vol=sum, ts=first bar's ts. The leading partial group (fetch window cut
+    it off) is dropped; the trailing partial group is the current unclosed
+    bar and is kept."""
+    groups = {}
+    order = []
+    for b in source_bars:
+        key = (b["ts"] // period_ms) * period_ms
+        if key not in groups:
+            groups[key] = []
+            order.append(key)
+        groups[key].append(b)
+    out = []
+    for idx, key in enumerate(order):
+        g = groups[key]
+        is_first = (idx == 0)
+        # a leading group with fewer bars than a full period is a cut-off
+        # fragment, not a real bar -> drop it
+        if is_first and len(g) * (source_bars[1]["ts"] - source_bars[0]["ts"]
+                                  if len(source_bars) > 1 else period_ms) < period_ms:
+            # only drop if the group is genuinely short AND it is not also
+            # the only/current group
+            if len(order) > 1:
+                continue
+        out.append({
+            "ts": g[0]["ts"],
+            "open": g[0]["open"],
+            "high": max(x["high"] for x in g),
+            "low": min(x["low"] for x in g),
+            "close": g[-1]["close"],
+            "vol": sum(x["vol"] for x in g),
+        })
+    return out
+
+
+# ---------------------------------------------------------------- Fib core
+
+def compute_fib(bars, tf):
+    """Swing state machine (lookback 50), faithful to wrun-fib-v26-final.txt
+    lines 917-944 — the contract (§1) names wrun as the authority where its
+    own text is ambiguous, and the repeated-confirmation case is exactly
+    such a case:
+    - at bar i>=50, candidate j=i-50: high[j] > max(high[i-49..i]) -> state 0,
+      low[j] < min(low[i-49..i]) -> state 1; high checked first (if/elif).
+    - topRun/bottomRun are reset ONLY on a state TRANSITION (1->0 sets
+      topRun=high[j], 0->1 sets bottomRun=low[j]). A confirmation arriving
+      while already in that state does NOT reset the run — tested 2026-12-03:
+      the literal "reset on every confirmation" reading gave a 4h top of
+      2530.51 (a months-old high) that the indicator never shows, while the
+      transition reading gives 1845.28, matching the indicator's run logic.
+    - run extremes extend on every later bar (wrun: unconditional max/min).
+    - ok iff BOTH a top transition and a bottom transition occurred inside
+      this window (cold-start state unknown otherwise -> warming_up).
+    swing_id = ts of the swing-point bar (j) of the latest transition.
+    end_anchor_ts = ts of the later run-extreme bar (the indicator's
+    fibEndAnchor, wrun-fib-v30-final.txt line 1140). Touch detection must
+    use end_anchor_ts, NOT swing_id (see swing_state_from_bars).
+    Returns dict with status ok|warming_up (+ levels)."""
+    result = {"tf": tf, "status": "warming_up", "bars": len(bars)}
+    if len(bars) < MIN_BARS:
+        result["reason"] = "only %d bars (< %d)" % (len(bars), MIN_BARS)
+        return result
+    L = LOOKBACK
+    state = -1  # -1 unknown, 0 swing-high state, 1 swing-low state
+    top_run = None
+    bottom_run = None
+    top_run_idx = -1
+    bottom_run_idx = -1
+    last_flip_ts = None      # ts of the swing-point bar (j) of latest transition
+    last_flip_kind = None
+    saw_top_flip = False
+    saw_bottom_flip = False
+    for i in range(len(bars)):
+        h = bars[i]["high"]
+        l = bars[i]["low"]
+        if i >= L:
+            j = i - L
+            h_back = bars[j]["high"]
+            l_back = bars[j]["low"]
+            s_highest = max(b["high"] for b in bars[i - L + 1:i + 1])
+            s_lowest = min(b["low"] for b in bars[i - L + 1:i + 1])
+            new_state = state
+            if h_back > s_highest:
+                new_state = 0
+            elif l_back < s_lowest:
+                new_state = 1
+            if new_state != state:
+                if new_state == 0 and state == 1:
+                    top_run = h_back
+                    top_run_idx = j
+                    last_flip_ts = bars[j]["ts"]
+                    last_flip_kind = "top"
+                    saw_top_flip = True
+                elif new_state == 1 and state == 0:
+                    bottom_run = l_back
+                    bottom_run_idx = j
+                    last_flip_ts = bars[j]["ts"]
+                    last_flip_kind = "bottom"
+                    saw_bottom_flip = True
+                state = new_state
+        # run extremes extend on every bar (wrun behaviour)
+        if top_run is not None and h > top_run:
+            top_run = h
+            top_run_idx = i
+        if bottom_run is not None and l < bottom_run:
+            bottom_run = l
+            bottom_run_idx = i
+    # End anchor (indicator wrun-fib-v30-final.txt line 1140): the LATER
+    # of the two run-extreme times. The indicator only counts touches on
+    # bars AFTER this time (line 1178: tj <= fibEndAnchor breaks the
+    # scan). Touch detection must use this, NOT the swing flip ts
+    # (swing_id): the flip ts is an earlier cutoff and counted pre-anchor
+    # touches the indicator excludes (OKX 15m 78.6%, Liu 2026-12-03).
+    end_anchor_ts = None
+    if top_run_idx >= 0 and bottom_run_idx >= 0:
+        end_anchor_ts = max(bars[top_run_idx]["ts"],
+                            bars[bottom_run_idx]["ts"])
+    result.update({
+        "top": top_run, "bottom": bottom_run,
+        "top_run_index": top_run_idx, "bottom_run_index": bottom_run_idx,
+        "end_anchor_ts": end_anchor_ts,
+        "swing_id": str(last_flip_ts) if last_flip_ts is not None else None,
+        "last_flip_kind": last_flip_kind,
+        "state": state,
+    })
+    if not (saw_top_flip and saw_bottom_flip):
+        result["reason"] = ("missing flip in window: top=%s bottom=%s"
+                            % (saw_top_flip, saw_bottom_flip))
+        return result
+    if top_run is None or bottom_run is None:
+        result["reason"] = "top/bottom run not set"
+        return result
+    # two anchors: start = earliest-in-time history point, end = diagonal opposite
+    if top_run_idx <= bottom_run_idx:
+        start_price, end_price = top_run, bottom_run
+    else:
+        start_price, end_price = bottom_run, top_run
+    span = end_price - start_price
+    levels = []
+    for name in LEVEL_NAMES:
+        levels.append({"name": name,
+                       "price": start_price + span * LEVEL_FACTORS[name]})
+    # midpoint tolerance: half distance to nearest neighbouring level price
+    prices_sorted = sorted(lv["price"] for lv in levels)
+    for lv in levels:
+        p = lv["price"]
+        neighbours = [q for q in prices_sorted if q != p]
+        lv["tol"] = min(abs(p - q) for q in neighbours) / 2.0 if neighbours else 0.0
+    # Expected rebound profit % for the three focus levels (Liu 2026-12-03):
+    #   MAX = to the final boundary 23.6% (largest space, same for all three)
+    #   MIN = to the first rebound target (78.6%->50%, 61.8%->38.2%,
+    #         50%->23.6%, so for 50% min == max).
+    # Profit % = |target price - level price| / level price (entry at the
+    # level). Reverse convention already applied above; do NOT "correct".
+    price_by_name = {lv["name"]: lv["price"] for lv in levels}
+    p236 = price_by_name["23.6%"]
+    for lv in levels:
+        if lv["name"] in FOCUS_LEVELS:
+            lv["profit_max_pct"] = (abs(p236 - lv["price"]) / lv["price"]
+                                    if lv["price"] else 0.0)
+            first = FIRST_TARGET[lv["name"]]
+            lv["profit_min_pct"] = (abs(price_by_name[first] - lv["price"])
+                                    / lv["price"] if first and lv["price"]
+                                    else None)
+    result.update({
+        "status": "ok",
+        "start_price": start_price, "end_price": end_price,
+        "levels": levels,
+        "price": bars[-1]["close"],
+        "price_time": iso_from_ts_ms(bars[-1]["ts"]),
+    })
+    return result
+
+
+def detect_touches(fib):
+    """Return list of level names whose midpoint-tolerance band holds the price."""
+    if fib.get("status") != "ok":
+        return []
+    price = fib["price"]
+    return [lv["name"] for lv in fib["levels"]
+            if abs(price - lv["price"]) <= lv["tol"]]
+
+
+# ---------------------------------------------------------------- swing opportunities (sequential-touch logic)
+# Liu 2026-12-03: touches within one swing are SEQUENTIAL. Price touches a
+# deep level first (the opportunity), then rebounds through shallower levels.
+# A shallower touch during the rebound is REALIZATION, not a new opportunity.
+# Per (symbol, tf, swing) track ONE active opportunity: the DEEPEST label
+# touched so far. Only a touch of a DEEPER label is a new opportunity.
+
+def level_band(level):
+    """(lo, hi) midpoint-tolerance band for a level dict."""
+    return (level["price"] - level["tol"], level["price"] + level["tol"])
+
+
+def bar_touched_levels(bar, levels):
+    """Level names whose tolerance band intersects bar [low, high].
+    Returned deepest-first (levels are stored deepest-first)."""
+    lo_b, hi_b = bar["low"], bar["high"]
+    out = []
+    for lv in levels:
+        lo, hi = level_band(lv)
+        if lo_b <= hi and hi_b >= lo:
+            out.append(lv["name"])
+    return out
+
+
+def swing_state_from_bars(bars, fib, base_dir=None):
+    """Reconstruct swing opportunity state from bar history.
+
+    bars: ascending bars used for the Fib computation. fib: compute_fib
+    result (status ok). Only bars STRICTLY AFTER the end anchor
+    (fib["end_anchor_ts"], the later run-extreme time, per the indicator
+    wrun-fib-v30-final.txt lines 1140/1178) belong to the retracement;
+    earlier bars are structure formation, not retracement touches. The
+    swing flip ts (swing_id) is a different, earlier cutoff and must NOT
+    be used here -- it counted pre-anchor touches the indicator excludes
+    (OKX 15m 78.6%, Liu 2026-12-03).
+    Simulates the sequential-touch state machine over the bars in time
+    order: the deepest label touched so far is the active opportunity; a
+    shallower touch after the deepest is realization (farthest level
+    reached toward 23.6%); a same-level touch is a retest (no change).
+    Touch price for a backfilled deepest touch = the level price (the exact
+    intra-bar touch price is unknowable); touch time = first bar ts that
+    intersected the deepest level's band.
+
+    CURRENT-LEG RULE (Liu 2026-12-03 reconstruction fix): the price returns
+    to the deepest level many times, starting a NEW rebound leg each time.
+    farthest/realized must reflect ONLY the current leg -- the rebound since
+    the LAST touch of the deepest level. A level reached in an earlier leg
+    (before the latest return to the deepest level) does NOT count toward
+    farthest/realized. So this is two passes: (1) find the deepest level
+    and the LAST time it was touched (leg start); (2) measure farthest
+    from the leg-start bar onward (band intersection, same as a touch).
+    Returns dict or None if no level was touched in the swing yet.
+    """
+    if fib.get("status") != "ok":
+        return None
+    swing_id = fib.get("swing_id")
+    if swing_id is None:
+        return None
+    try:
+        flip_ts = int(swing_id)
+    except (ValueError, TypeError):
+        return None
+    # Touch cutoff: the indicator's end anchor (see docstring). Strictly
+    # after it (tj <= fibEndAnchor breaks the indicator's scan). Fall
+    # back to flip_ts only if end_anchor_ts is missing (defensive;
+    # status ok always carries it).
+    end_anchor_ts = fib.get("end_anchor_ts")
+    if end_anchor_ts is not None:
+        cutoff_ts = int(end_anchor_ts)
+        cutoff_strict = True
+    else:
+        if base_dir is not None:
+            log_line(base_dir, "WARN %s end_anchor_ts missing; falling "
+                     "back to flip_ts for touch cutoff" % fib.get("tf", "?"))
+        cutoff_ts = flip_ts
+        cutoff_strict = False
+    levels = fib["levels"]
+    price_by_name = {lv["name"]: lv["price"] for lv in levels}
+    p236 = price_by_name.get("23.6%")
+    # Pass 1: deepest level (first touch time) + last touch time per level.
+    deepest_rank = 0
+    deepest_name = None
+    deepest_touch_price = None
+    deepest_touch_time = None
+    deepest_touch_ts = None
+    last_touch_ts = {}
+    for bar in bars:
+        if bar["ts"] < cutoff_ts or (cutoff_strict
+                                     and bar["ts"] == cutoff_ts):
+            continue
+        touched = bar_touched_levels(bar, levels)
+        if not touched:
+            continue
+        for lv in touched:
+            last_touch_ts[lv] = bar["ts"]
+        bar_deepest = touched[0]
+        bar_deepest_rank = DEPTH_RANK[bar_deepest]
+        if bar_deepest_rank > deepest_rank:
+            deepest_rank = bar_deepest_rank
+            deepest_name = bar_deepest
+            deepest_touch_price = price_by_name[bar_deepest]
+            deepest_touch_time = iso_from_ts_ms(bar["ts"])
+            deepest_touch_ts = bar["ts"]
+    if deepest_name is None:
+        return None
+    # FRAMEWORK LEVELS RULE (Liu 2026-12-03 13:55: "38.2%是不是不算?" --
+    # YES, 38.2% does NOT count; my earlier "38.2% counts" answer was
+    # wrong). The indicator source wrun-fib-v30-final.txt lines 1168-1224
+    # is the authority and is unambiguous: tolerances are computed ONLY
+    # for tol786/tol618/tol50 (no tol382/tol236), touch detection ONLY
+    # checks touched786/touched618/touched50 (no touched382/touched236),
+    # and deepest-first selection ONLY considers those three (78.6% ->
+    # 61.8% -> 50%); if none is touched fibReachFound stays false and NO
+    # rectangle is drawn. 38.2% appears ONLY as a rebound TARGET
+    # (fibReachDst: 78.6% -> 50%/38.2%, 61.8% -> 38.2%), and 23.6% is
+    # the rectangle's far edge, not a source. So ONLY 78.6%/61.8%/50%
+    # can be the framework level. This supersedes the 13:50 narrow
+    # "deepest == 23.6%" degenerate-rectangle check (BTC 1d: deepest
+    # 23.6% = 62716.73, rectangle [23.6%, 23.6%] a single point) --
+    # generalized: deepest 38.2% or 23.6% -> NO framework. General rule
+    # for every coin/timeframe, not a BTC 1d special case. Return None
+    # so the dashboard shows 暂无框架.
+    if deepest_name not in ("78.6%", "61.8%", "50%"):
+        return None
+    # Framework touch count (Liu 2026-12-03 13:30 CORRECTION -- count BARS,
+    # not visits: \"按照完整K线根数算\" (12:37) and his ETH 1w evidence
+    # (13:30, OpenMarket chart): ETH 1w framework is 78.6% = 1841.60
+    # (NOT 61.8% = 2437.27 -- that was my error; both levels happen to
+    # have 11 bars, but the framework line is 78.6%), touched by 11
+    # weekly bars after the end anchor (2026-02-02, 02-23, 06-01, 06-15,
+    # 07-13, 07-20, 07-27, 08-03, 11-09, 11-16, 11-23); Liu says
+    # \"不止6次\" -- 11 bars fits, the visit count (6) does not. A bar
+    # counts ONLY if its raw [low, high] actually contains the EXACT
+    # framework line price (low <= line_price <= high). No tolerance
+    # expansion for the touch itself (Liu 13:19: \"不是，碰到那条线才算
+    # 啊\"). Each bar counts separately, even consecutive ones -- NO
+    # grouping into visits (the distinct-visit counting was wrong and is
+    # removed). Only bars strictly after the end anchor count. The last
+    # bar IS counted even though it is still forming (Liu 2026-12-03
+    # 13:44: "btc1周那根可以算上，虽然没收线，但是，就算它收线的时候，
+    # 也一样是会算上的"): a bar's [low, high] only expands before close,
+    # so once it touches the line it cannot un-touch -- it will count
+    # when it closes anyway. This closes the BTC 1w gap: 61.8% =
+    # 57739.49 is touched by 3 bars (Nov 16, Nov 23, Nov 30 forming),
+    # matching Liu's "almost 3". The
+    # rectangle start (first bar within the tolerance band) is a separate
+    # concept -- tolerance IS used there (Liu 13:12), but NOT for counting
+    # touches. Verified 2026-12-03: ETH 1w 78.6% = 11 bars; BTC 1w
+    # 61.8% = 3 bars (incl. forming); BTC 15m 78.6% = 1 bar at the time
+    # Liu said \"15分才碰了1次\" (12:45; the 13:00 bar was still forming
+    # then, and it counts now that it has closed).
+    deepest_level = [lv for lv in levels if lv["name"] == deepest_name][0]
+    fw_price = deepest_level["price"]
+    framework_touch_count = 0
+    for bar in bars:
+        if bar["ts"] < cutoff_ts or (cutoff_strict
+                                     and bar["ts"] == cutoff_ts):
+            continue
+        if bar["low"] <= fw_price <= bar["high"]:
+            framework_touch_count += 1
+    # Current rebound leg starts at the LAST touch of the deepest level:
+    # a return to the deepest level ends the previous leg and starts a new
+    # one, so earlier legs' maxima must not count toward farthest.
+    leg_start_ts = last_touch_ts.get(deepest_name)
+    # Pass 2: farthest (shallowest) level touched in the current leg only.
+    farthest_rank = deepest_rank
+    farthest_name = deepest_name
+    for bar in bars:
+        if bar["ts"] < leg_start_ts:
+            continue
+        # End-anchor cutoff (redundant by construction: leg_start_ts is a
+        # post-anchor touch time, but explicit so both passes use it).
+        if bar["ts"] < cutoff_ts or (cutoff_strict
+                                     and bar["ts"] == cutoff_ts):
+            continue
+        touched = bar_touched_levels(bar, levels)
+        if not touched:
+            continue
+        bar_shallowest = touched[-1]
+        bar_shallowest_rank = DEPTH_RANK[bar_shallowest]
+        if bar_shallowest_rank < farthest_rank:
+            farthest_rank = bar_shallowest_rank
+            farthest_name = bar_shallowest
+    farthest_price = price_by_name[farthest_name]
+    if p236 is None or deepest_touch_price is None:
+        realized = 0.0
+    elif p236 == deepest_touch_price:
+        realized = 1.0
+    else:
+        realized = (farthest_price - deepest_touch_price) / (p236 - deepest_touch_price)
+        realized = max(0.0, min(1.0, realized))
+    # Movement description (Liu 2026-12-03 12:50, for dashboard display):
+    # "从 {deepest} 出发，{最高/最低}到 {farthest}，现价在 {nearest} 附近".
+    # Direction compares farthest vs deepest level prices; if the price
+    # has not left the deepest level yet, "还没离开" replaces the 到-clause.
+    # Nearest level = Fib level whose price is closest to the current price.
+    # Touch count is NOT included.
+    current_price = fib.get("price")
+    if current_price is not None:
+        nearest_level = min(
+            levels, key=lambda lv: abs(lv["price"] - current_price))["name"]
+    else:
+        nearest_level = deepest_name
+    if farthest_price > deepest_touch_price:
+        move_clause = "最高到 %s" % farthest_name
+    elif farthest_price < deepest_touch_price:
+        move_clause = "最低到 %s" % farthest_name
+    else:
+        move_clause = "还没离开"
+    movement_desc = ("从 %s 出发，%s，现价在 %s 附近"
+                     % (deepest_name, move_clause, nearest_level))
+    # Price path for the dashboard chart (Liu 2026-12-03 14:13, approved
+    # demo fib-path-demo.html -- the vertical ladder demo was rejected:
+    # "我什么都没看懂啊" -- he wants the JOURNEY: where it starts, to
+    # which point, from where it reverses, to where it is now). Close-price
+    # series from the framework start (first touch of the deepest level,
+    # = rectangle left edge) to the latest bar, forming bar included.
+    # Capped at 120 points, downsampled evenly, first and last kept.
+    # Only written when a framework exists (this function returns None
+    # otherwise). Dashboard draws the polyline from it.
+    path_bars = [b for b in bars if b["ts"] >= deepest_touch_ts]
+    if len(path_bars) > 120:
+        n_path = len(path_bars)
+        path_idx = sorted({round(i * (n_path - 1) / 119)
+                           for i in range(120)})
+        path_bars = [path_bars[i] for i in path_idx]
+    path = [[b["ts"], round(b["close"], 2)] for b in path_bars]
+    return {
+        "deepest_level": deepest_name,
+        "deepest_touch_price": deepest_touch_price,
+        "deepest_touch_time": deepest_touch_time,
+        "deepest_level_price": price_by_name[deepest_name],
+        "framework_touched": framework_touch_count > 0,
+        "framework_touch_count": framework_touch_count,
+        "farthest_level": farthest_name,
+        "farthest_level_price": farthest_price,
+        "movement_desc": movement_desc,
+        "path": path,
+        "realized_pct": realized,
+        "realization": ("fresh" if realized < REALIZED_FRESH_MAX else
+                        ("partial" if realized < REALIZED_ALMOST_MIN else "almost")),
+        "status": "completed" if realized >= 1.0 else "active",
+        "max_target": p236,
+        "leg_start_time": (iso_from_ts_ms(leg_start_ts)
+                           if leg_start_ts else None),
+    }
+
+
+def realization_pct(deepest_touch_price, farthest_level_price, p236):
+    """Fraction of the move deepest-touch-price -> 23.6% price already
+    covered by reaching farthest_level_price. Clamped to [0, 1]."""
+    if deepest_touch_price is None or p236 is None:
+        return 0.0
+    if p236 == deepest_touch_price:
+        return 1.0
+    r = (farthest_level_price - deepest_touch_price) / (p236 - deepest_touch_price)
+    return max(0.0, min(1.0, r))
+
+
+def realization_band(realized):
+    """fresh <25%, partial 25-80%, almost >=80% (Liu: almost = mostly done,
+    NOT a fresh entry)."""
+    return ("fresh" if realized < REALIZED_FRESH_MAX else
+            ("partial" if realized < REALIZED_ALMOST_MIN else "almost"))
+
+
+# ---------------------------------------------------------------- cycle
+
+def load_json(path, default):
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return default
+
+
+def run_cycle(base_dir, dry_run=False, log=True):
+    started = time.time()
+    gen_dt = datetime.now(CST)
+    generated_at = gen_dt.isoformat(timespec="seconds")
+    next_dt = gen_dt + timedelta(seconds=POLL_INTERVAL_SECS)
+
+    def emit(msg):
+        if log:
+            if dry_run:
+                print("%s %s" % (now_iso(), msg), flush=True)
+            else:
+                log_line(base_dir, msg)
+
+    watchlist_path = os.path.join(base_dir, "watchlist.json")
+    watchlist = load_json(watchlist_path, None)
+    if not watchlist or not watchlist.get("symbols"):
+        watchlist = {"symbols": ["ETH"],
+                     "updated_at": generated_at}
+        if not dry_run:
+            atomic_write(watchlist_path,
+                         json.dumps(watchlist, ensure_ascii=False, indent=2))
+            emit("watchlist.json missing/empty; created default [ETH]")
+    symbols_raw = watchlist["symbols"]
+    state_path = os.path.join(base_dir, "state.json")
+    state = load_json(state_path, {}) if not dry_run else load_json(state_path, {})
+    reported = state.get("reported", {}) if isinstance(state, dict) else {}
+    swings_state = state.get("swings", {}) if isinstance(state, dict) else {}
+    # Per-swing opportunity records (sequential-touch logic, Liu 2026-12-03):
+    # keyed by "{symbol}|{tf}", ONE active opportunity per swing (the
+    # DEEPEST label touched). Rebound crossings are realization, not entries.
+    swing_opps = state.get("swing_opps", {}) if isinstance(state, dict) else {}
+    if not isinstance(swing_opps, dict):
+        swing_opps = {}
+    # Active data source (Liu 2026-12-03 15:07): read fresh every cycle
+    # from datasource.json (the dashboard's set-source action writes it).
+    # A source switch is a different data regime (different prices and
+    # swing_ids) -> treat as a cold start for alerts: drop persisted
+    # swing records so old touches backfill and NEVER alert on the new
+    # source. Reuses the existing cold-start path (persisted is None).
+    # `reported` keys carry the old regime's swing_ids and simply never
+    # match the new ones; they are harmless and kept.
+    source_id = load_datasource(base_dir)
+    adapter = get_adapter(source_id)
+    prev_source = state.get("datasource") if isinstance(state, dict) else None
+    if prev_source is not None and prev_source != source_id:
+        emit("datasource changed %s -> %s; resetting swing_opps "
+             "(cold start, backfill only)" % (prev_source, source_id))
+        swing_opps = {}
+
+    new_opps = []
+    symbols_out = []
+    last_error = None
+    osc_time = [0.0]   # seconds spent computing osc statuses this cycle
+    osc_count = [0]    # framework timeframes that got a status row
+    # cache native bars per symbol so 45m/3h reuse 15m/1H fetches
+    for raw_symbol in symbols_raw:
+        symbol, inst_id = normalize_symbol(raw_symbol, adapter)
+        sym_entry = {"symbol": symbol, "instId": inst_id, "status": "ok",
+                     "source": source_id,
+                     "exchange": adapter["exchange"],
+                     "instrument_type": adapter["instrument_type"],
+                     "price": None, "price_time": generated_at,
+                     "timeframes": []}
+        # UTC-week cache for the 1w oscillator status (one refresh per
+        # symbol per cycle: 1 extra 1h fetch when warm, plus backfill
+        # pages while incomplete). Dry-run reads the cache read-only and
+        # writes nothing. A refresh failure never breaks the cycle.
+        weekly_weeks, weekly_complete = [], False
+        try:
+            if dry_run:
+                _c = load_weekly_cache(base_dir, source_id, symbol)
+                if _c is not None:
+                    weekly_weeks = _c.get("weeks") or []
+                    weekly_complete = bool(_c.get("complete"))
+            else:
+                weekly_weeks, weekly_complete = refresh_weekly_cache(
+                    base_dir, adapter, symbol, inst_id, source_id, emit)
+        except Exception as e:
+            emit("WARN weekly %s: %s" % (symbol, e))
+        native_cache = {}
+        try:
+            for tf, native_bar, period_ms, src_tf in TIMEFRAMES:
+                tf_entry = {"tf": tf, "status": "error", "updated_at": generated_at}
+                try:
+                    if src_tf is not None:
+                        if src_tf not in native_cache:
+                            src_bar = NATIVE_BAR[src_tf]
+                            # Deep fetch for synthesis: 900 source bars
+                            # -> 300 synthesized bars (both flips in-window).
+                            native_cache[src_tf] = adapter["fetch_bars"](
+                                inst_id, src_bar,
+                                target_count=SYNTH_SOURCE_FETCH)
+                        bars = aggregate_bars(native_cache[src_tf], period_ms)
+                    else:
+                        if tf not in native_cache:
+                            if tf in SYNTH_SOURCE.values():
+                                # Synthesis source: fetch deep, but compute
+                                # its OWN Fib on the last 360 bars only
+                                # (unchanged window -> no re-alerts).
+                                native_cache[tf] = adapter["fetch_bars"](
+                                    inst_id, native_bar,
+                                    target_count=SYNTH_SOURCE_FETCH)
+                            else:
+                                native_cache[tf] = adapter["fetch_bars"](
+                                    inst_id, native_bar, target_count=300)
+                        if tf in SYNTH_SOURCE.values():
+                            bars = native_cache[tf][-SYNTH_SOURCE_WINDOW:]
+                        else:
+                            bars = native_cache[tf]
+                    fib = compute_fib(bars, tf)
+                    tf_entry["bars"] = len(bars)
+                    if fib["status"] == "ok":
+                        touched = detect_touches(fib)
+                        tf_entry.update({
+                            "status": "ok",
+                            "top": fib["top"], "bottom": fib["bottom"],
+                            "start_price": fib["start_price"],
+                            "end_price": fib["end_price"],
+                            "levels": fib["levels"],
+                            "touched": touched,
+                            "swing_id": fib["swing_id"],
+                            "updated_at": generated_at,
+                        })
+                        if tf == "5m":
+                            sym_entry["price"] = fib["price"]
+                            sym_entry["price_time"] = fib["price_time"]
+                        # ---- sequential-touch swing opportunity (Liu 2026-12-03) ----
+                        # ONE active opportunity per (symbol, tf, swing): the
+                        # DEEPEST label touched so far. A shallower touch is
+                        # REALIZATION, not a new opportunity. Only a DEEPER
+                        # touch alerts. Reconstruct from bar history so
+                        # touches from before the scanner started are
+                        # recovered (backfilled, not re-alerted).
+                        swing_key = "%s|%s" % (symbol, tf)
+                        persisted = swing_opps.get(swing_key)
+                        recon = swing_state_from_bars(bars, fib, base_dir)
+                        swing_rec = None
+                        if recon is not None:
+                            lvl_price = {l["name"]: l["price"]
+                                         for l in fib["levels"]}
+                            p236 = lvl_price["23.6%"]
+                            deepest = recon["deepest_level"]
+                            d_rank = DEPTH_RANK[deepest]
+                            # Touch price/time: live if the current price is
+                            # touching the deepest level right now, else the
+                            # backfilled values from reconstruction.
+                            if deepest in touched:
+                                touch_price = fib["price"]
+                                touch_time = generated_at
+                            else:
+                                touch_price = recon["deepest_touch_price"]
+                                touch_time = recon["deepest_touch_time"]
+                            # Prefer a previously recorded live touch price for
+                            # this exact level+swing (migration accuracy).
+                            old_key = "%s|%s|%s|%s" % (symbol, tf, deepest,
+                                                      fib["swing_id"])
+                            if (old_key in reported
+                                    and isinstance(reported[old_key], dict)):
+                                prev = reported[old_key]
+                                if prev.get("price"):
+                                    touch_price = prev["price"]
+                                if prev.get("time"):
+                                    touch_time = prev["time"]
+                            farthest = recon["farthest_level"]
+                            farthest_price = lvl_price[farthest]
+                            realized = realization_pct(touch_price,
+                                                       farthest_price, p236)
+                            # Profit space FIXED to the framework line (Liu
+                            # 2026-12-03 14:38): the space is a property of
+                            # the framework, used to judge whether it is
+                            # worth acting on — it must NOT move with the
+                            # current price. Max = deepest level -> 23.6%;
+                            # min = deepest level -> FIRST_TARGET[deepest]
+                            # (78.6%->50%, 61.8%->38.2%, 50%->23.6%),
+                            # fixed, no switching, no chain fallback. These
+                            # are the per-level values compute_fib already
+                            # wrote into fib["levels"].
+                            current_price = fib["price"]
+                            min_target_name = FIRST_TARGET.get(deepest)
+                            min_target = (lvl_price.get(min_target_name)
+                                          if min_target_name else None)
+                            deepest_lv = next(
+                                (l for l in fib["levels"]
+                                 if l["name"] == deepest), None)
+                            if (deepest_lv is not None
+                                    and deepest_lv.get("profit_max_pct")
+                                    is not None):
+                                profit_max = deepest_lv["profit_max_pct"]
+                                profit_min = deepest_lv["profit_min_pct"]
+                            else:
+                                # Fallback (deepest not a focus level):
+                                # same fixed formula from the line price.
+                                dl_price = lvl_price[deepest]
+                                profit_max = (abs(p236 - dl_price) / dl_price
+                                              if dl_price else 0.0)
+                                profit_min = (
+                                    abs(min_target - dl_price) / dl_price
+                                    if min_target is not None and dl_price
+                                    else None)
+                            # Opportunity? (Liu 2026-12-03): a focus level
+                            # touched AND realization < 80% (still meaningful
+                            # space). No focus touch, or >=80% realized, is
+                            # NOT an opportunity.
+                            has_opportunity = (
+                                deepest in FOCUS_LEVELS
+                                and realized < REALIZED_ALMOST_MIN)
+                            is_cold_start = persisted is None
+                            is_new_swing = (
+                                persisted is not None
+                                and persisted.get("swing_id") != fib["swing_id"])
+                            if is_cold_start:
+                                # No persisted record for this tf at all:
+                                # backfill only, NEVER alert old touches.
+                                base_alerted = None
+                                first_seen = generated_at
+                            elif is_new_swing:
+                                # Fresh Fib range; alerted rank resets to 0
+                                # (nothing alerted yet in this swing).
+                                base_alerted = 0
+                                first_seen = generated_at
+                            else:
+                                base_alerted = persisted.get(
+                                    "alerted_deepest_rank", 0)
+                                first_seen = persisted.get("first_seen",
+                                                           generated_at)
+                            # Snapshot swing record (Liu 2026-12-03 10:50):
+                            # display carries ONLY the framework (deepest
+                            # level) + profit % — opportunity/realization
+                            # judgments were removed pending re-deliberation.
+                            # realized/has_opportunity are still computed
+                            # above (alert gating) but not written out.
+                            swing_rec = {
+                                "symbol": symbol, "tf": tf,
+                                "swing_id": fib["swing_id"],
+                                "deepest_level": deepest,
+                                "deepest_touch_price": touch_price,
+                                "deepest_touch_time": touch_time,
+                                "deepest_level_price": lvl_price[deepest],
+                                "framework_touched": recon["framework_touched"],
+                                "framework_touch_count": recon["framework_touch_count"],
+                                "farthest_level": farthest,
+                                "farthest_level_price": farthest_price,
+                                "movement_desc": recon["movement_desc"],
+                                "path": recon["path"],
+                                "max_target": p236,
+                                "min_target": min_target,
+                                "min_target_level": min_target_name,
+                                "current_price": current_price,
+                                "profit_max_pct": profit_max,
+                                "profit_min_pct": profit_min,
+                                "backfilled": bool(is_cold_start),
+                                "alerted_deepest_rank": d_rank,
+                                "first_seen": first_seen,
+                                "last_updated": generated_at,
+                            }
+                            # ---- oscillator/RSI status row (Liu 2026-12-03
+                            # 17:14 approved the v4 demo) ----
+                            # Display only, on framework cards: 震荡波 | RSI
+                            # 均线 | 资金流. No reversal, no divergence.
+                            # Never alerts; never touches the Fib or alert
+                            # logic above. 1w uses the cached UTC weeks
+                            # (full history, complete cache only — truncated
+                            # history gives wrong values); other TFs use the
+                            # last OSC_WINDOW bars of the Fib window (v4
+                            # demo parity). A failure here only drops this
+                            # cycle's row for this timeframe.
+                            try:
+                                _ot0 = time.time()
+                                if tf == "1w":
+                                    _bars = (weekly_weeks if
+                                             (weekly_complete and weekly_weeks)
+                                             else None)
+                                else:
+                                    _bars = bars[-OSC_WINDOW:]
+                                _st = (osc_mod.compute_osc_status(_bars)
+                                       if _bars else None)
+                                if _st is not None:
+                                    swing_rec["osc_status"] = _st
+                                    osc_count[0] += 1
+                                osc_time[0] += time.time() - _ot0
+                            except Exception as e:
+                                emit("WARN osc %s %s: %s"
+                                     % (symbol, tf, e))
+                            # ---- alert decision ----
+                            do_alert = False
+                            if is_cold_start:
+                                do_alert = False  # backfill only
+                            elif d_rank > base_alerted:
+                                if realized < REALIZED_ALMOST_MIN:
+                                    # Genuinely new DEEPER touch, still a real
+                                    # opportunity (<80% realized) -> alert.
+                                    do_alert = True
+                                # else: mostly/fully realized already -> record
+                                # it as seen (alerted rank = d_rank) but do
+                                # not alert; not a real opportunity anymore.
+                            if do_alert:
+                                alert_key = "%s|%s|%s|%s" % (
+                                    symbol, tf, deepest, fib["swing_id"])
+                                if alert_key not in reported:
+                                    opp = {
+                                        "id": "%s|%s|%s" % (
+                                            symbol, tf, fib["swing_id"]),
+                                        "symbol": symbol, "tf": tf,
+                                        "level": deepest, "price": touch_price,
+                                        "level_price": lvl_price[deepest],
+                                        "time": touch_time,
+                                        "swing_id": fib["swing_id"],
+                                        "status": "new",
+                                        "max_target": p236,
+                                        "min_target": min_target,
+                                        "min_target_level": min_target_name,
+                                        "current_price": current_price,
+                                        "profit_max_pct": profit_max,
+                                        "profit_min_pct": profit_min,
+                                        "has_opportunity": has_opportunity,
+                                        "farthest_level": farthest,
+                                        "farthest_level_price": farthest_price,
+                                        "realized_pct": realized,
+                                        "realization":
+                                            realization_band(realized),
+                                        "swing_status": (
+                                            "completed" if realized >= 1.0
+                                            else "active"),
+                                    }
+                                    reported[alert_key] = opp
+                                    new_opps.append(opp)
+                            else:
+                                # No alert: keep the alerted rank at the
+                                # level we have already covered (cold start
+                                # and fully-realized cases mark the deepest as
+                                # seen; same-swing non-deeper touches keep the
+                                # previous rank).
+                                if is_cold_start:
+                                    swing_rec["alerted_deepest_rank"] = d_rank
+                                elif d_rank > base_alerted:
+                                    swing_rec["alerted_deepest_rank"] = d_rank
+                                else:
+                                    swing_rec["alerted_deepest_rank"] = base_alerted
+                            swing_opps[swing_key] = swing_rec
+                        else:
+                            # No touch in this swing yet. If the swing
+                            # changed, reset the record so the old swing's
+                            # opportunity does not linger on the dashboard.
+                            if (persisted is not None
+                                    and persisted.get("swing_id")
+                                    != fib["swing_id"]):
+                                swing_opps[swing_key] = {
+                                    "symbol": symbol, "tf": tf,
+                                    "swing_id": fib["swing_id"],
+                                    "deepest_level": None,
+                                    "deepest_touch_price": None,
+                                    "deepest_touch_time": None,
+                                    "deepest_level_price": None,
+                                    "farthest_level": None,
+                                    "farthest_level_price": None,
+                                    "movement_desc": None,
+                                    "path": None,
+                                    "max_target": None, "min_target": None,
+                                    "min_target_level": None,
+                                    "current_price": None,
+                                    "profit_max_pct": None,
+                                    "profit_min_pct": None,
+                                    "backfilled": False,
+                                    "alerted_deepest_rank": 0,
+                                    "first_seen": generated_at,
+                                    "last_updated": generated_at,
+                                }
+                        tf_entry["swing"] = swing_rec
+                    else:
+                        tf_entry["status"] = "warming_up"
+                        tf_entry["reason"] = fib.get("reason")
+                    # persist swing debug state
+                    swings_state.setdefault(symbol, {})[tf] = {
+                        "swing_id": fib.get("swing_id"),
+                        "topRun": fib.get("top"), "bottomRun": fib.get("bottom"),
+                        "topRunIndex": fib.get("top_run_index"),
+                        "bottomRunIndex": fib.get("bottom_run_index"),
+                        "status": fib["status"],
+                        "bars": len(bars),
+                    }
+                except Exception as e:  # one timeframe failing must not abort
+                    tf_entry["status"] = "error"
+                    tf_entry["reason"] = str(e)
+                    last_error = "%s %s: %s" % (symbol, tf, e)
+                    emit("ERROR %s" % last_error)
+                sym_entry["timeframes"].append(tf_entry)
+            if sym_entry["price"] is None:
+                # fall back to any ok timeframe's price (5m fetch failed)
+                for tf_e in sym_entry["timeframes"]:
+                    if tf_e.get("status") == "ok":
+                        sym_entry["price"] = None
+                        break
+            if all(t.get("status") == "error" for t in sym_entry["timeframes"]):
+                sym_entry["status"] = "invalid"
+            elif any(t.get("status") == "error" for t in sym_entry["timeframes"]):
+                sym_entry["status"] = "partial"
+        except Exception as e:  # one symbol failing must not abort the cycle
+            sym_entry["status"] = "invalid"
+            last_error = "%s: %s" % (symbol, e)
+            emit("ERROR %s" % last_error)
+        symbols_out.append(sym_entry)
+
+    # Opportunities list REMOVED from the snapshot (Liu 2026-12-03 10:50):
+    # display keeps ONLY the framework (deepest level) + profit % per
+    # timeframe; opportunity/realization judgments are pending
+    # re-deliberation. The hook alert path (new_opps ->
+    # alerts_pending.json) is unchanged.
+    all_opps = []
+
+    snapshot = {
+        "generated_at": generated_at,
+        "generated_at_ts": int(gen_dt.timestamp() * 1000),
+        "scanner": {"status": "ok" if last_error is None else "partial",
+                    "last_check": generated_at,
+                    "next_check": next_dt.isoformat(timespec="seconds"),
+                    "last_error": last_error,
+                    "poll_interval_secs": POLL_INTERVAL_SECS},
+        "watchlist": [normalize_symbol(s, adapter)[0] for s in symbols_raw],
+        "datasource": {"source": source_id,
+                       "exchange": adapter["exchange"],
+                       "instrument_type": adapter["instrument_type"],
+                       "display_name": adapter["display_name"]},
+        "symbols": symbols_out,
+        "opportunities": all_opps,
+    }
+    elapsed = time.time() - started
+    emit("cycle done in %.1fs: %d symbol(s), %d new opportunit(ies), "
+         "osc_status %d row(s) in %.1fs, error=%s"
+         % (elapsed, len(symbols_out), len(new_opps),
+            osc_count[0], osc_time[0], last_error))
+    if dry_run:
+        print(json.dumps(snapshot, ensure_ascii=False, indent=2))
+        print("DRY-RUN: no files written. new opportunities: %d" % len(new_opps))
+        return {"snapshot": snapshot, "new_opportunities": new_opps,
+                "state": state, "elapsed": elapsed}
+
+    # persist: state.json (reported + swings + swing_opps + opportunities),
+    # snapshot, pending
+    new_state = {
+        "reported": reported,
+        "swings": swings_state,
+        "swing_opps": swing_opps,
+        "opportunities": all_opps,
+        "datasource": source_id,
+        "last_success": generated_at,
+        "last_run": generated_at,
+    }
+    atomic_write(state_path, json.dumps(new_state, ensure_ascii=False, indent=2))
+    atomic_write(os.path.join(base_dir, "dashboard_snapshot.json"),
+                 json.dumps(snapshot, ensure_ascii=False, indent=2))
+    if new_opps:
+        pending_path = os.path.join(base_dir, "alerts_pending.json")
+        pending = load_json(pending_path, [])
+        if not isinstance(pending, list):
+            pending = []
+        have = {p.get("id") for p in pending}
+        pending.extend([o for o in new_opps if o["id"] not in have])
+        atomic_write(pending_path,
+                     json.dumps(pending, ensure_ascii=False, indent=2))
+    else:
+        # ensure the file exists for the hook to read
+        pending_path = os.path.join(base_dir, "alerts_pending.json")
+        if not os.path.exists(pending_path):
+            atomic_write(pending_path, "[]")
+    if elapsed > CYCLE_TIMEOUT_SECS:
+        emit("WARNING cycle took %.1fs (> %ds budget)"
+             % (elapsed, CYCLE_TIMEOUT_SECS))
+    return {"snapshot": snapshot, "new_opportunities": new_opps,
+            "state": new_state, "elapsed": elapsed}
+
+
+# ---------------------------------------------------------------- CLI
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(
+        description="Fib scanner (stdlib only; pluggable data-source adapters)")
+    ap.add_argument("--once", action="store_true")
+    ap.add_argument("--loop", action="store_true")
+    ap.add_argument("--dry-run", action="store_true")
+    ap.add_argument("--base-dir", default=None,
+                    help="directory holding watchlist/state/snapshot "
+                         "(default: script directory; test-only)")
+    args = ap.parse_args(argv)
+    base_dir = args.base_dir or os.path.dirname(os.path.abspath(__file__))
+    os.makedirs(base_dir, exist_ok=True)
+    if args.loop:
+        while True:
+            start = time.time()
+            try:
+                run_cycle(base_dir, dry_run=args.dry_run)
+            except Exception as e:
+                log_line(base_dir, "ERROR cycle aborted: %s" % e)
+            time.sleep(max(0, POLL_INTERVAL_SECS - (time.time() - start)))
+    else:
+        run_cycle(base_dir, dry_run=args.dry_run)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

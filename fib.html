@@ -265,15 +265,27 @@ function rkSnapshotHtml(rk) {
     s += '<circle cx="' + X(n - 1).toFixed(1) + '" cy="' + Y(lastClose).toFixed(1) + '" r="3" fill="#d93025"/>';
   }
   s += "</svg>";
-  // Blue->red time distance (Liu 2026-12-05): hours from framework
-  // start to the current price. <1h -> minutes, <48h -> hours,
-  // >=48h -> days (1 decimal).
+  // Blue->red time distance (Liu 2026-12-05): from framework start
+  // to the current price. Prefers fw_age_min (exact integer minutes);
+  // falls back to fw_age_h for older snapshots. <60min -> minutes
+  // (0 -> "刚刚"), <48h -> hours+minutes ("X小时Y分钟", Y=0 omitted),
+  // >=48h -> days (1 decimal, unchanged).
   var durText = "";
-  var fwAgeH = rk.fw_age_h;
-  if (fwAgeH !== null && fwAgeH !== undefined && !Number.isNaN(fwAgeH)) {
-    if (fwAgeH < 1) durText = "蓝→红 " + Math.round(fwAgeH * 60) + "分钟";
-    else if (fwAgeH < 48) durText = "蓝→红 " + (Number.isInteger(fwAgeH) ? fwAgeH : fwAgeH.toFixed(1)) + "小时";
-    else durText = "蓝→红 " + (fwAgeH / 24).toFixed(1) + "天";
+  var fwMin = rk.fw_age_min;
+  if ((fwMin === null || fwMin === undefined || Number.isNaN(fwMin)) && rk.fw_age_h !== null && rk.fw_age_h !== undefined && !Number.isNaN(rk.fw_age_h)) {
+    fwMin = Math.round(rk.fw_age_h * 60);
+  }
+  if (fwMin !== null && fwMin !== undefined && !Number.isNaN(fwMin)) {
+    if (fwMin <= 0) durText = "蓝→红 刚刚";
+    else if (fwMin < 60) durText = "蓝→红 " + fwMin + "分钟";
+    else if (fwMin < 2880) {
+      var _h = Math.floor(fwMin / 60), _m = fwMin % 60;
+      durText = "蓝→红 " + _h + "小时" + (_m ? _m + "分钟" : "");
+    } else if (rk.fw_age_h !== null && rk.fw_age_h !== undefined && !Number.isNaN(rk.fw_age_h)) {
+      durText = "蓝→红 " + (rk.fw_age_h / 24).toFixed(1) + "天";
+    } else {
+      durText = "蓝→红 " + (fwMin / 1440).toFixed(1) + "天";
+    }
   }
   return '<div class="rk-label">白线 · 月湾' + (durText ? " · " + durText : "") + "</div>" + s;
 }

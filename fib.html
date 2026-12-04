@@ -52,7 +52,10 @@ main { padding: 12px 16px 32px; max-width: 1100px; margin: 0 auto; }
 .tf-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(300px, 1fr)); gap: 10px; }
 @media (max-width: 360px) { .tf-grid { grid-template-columns: 1fr; } }
 .tf-card { border: 1px solid var(--border-soft); border-radius: 8px; padding: 10px 12px; background: var(--surface); }
-.tf-name { font-size: 13px; font-weight: 700; color: var(--muted); margin-bottom: 6px; }
+.tf-name { font-size: 13px; font-weight: 700; color: var(--muted); margin-bottom: 6px; display: flex; justify-content: space-between; align-items: center; }
+.tf-trend { font-size: 13px; font-weight: 700; }
+.tf-trend.up { color: #188038; }
+.tf-trend.down { color: #d93025; }
 .fw-line { font-size: 16px; margin-bottom: 4px; }
 .profit { font-size: 13px; margin-bottom: 4px; }
 .touch { font-size: 13px; color: var(--green); margin-bottom: 6px; }
@@ -256,7 +259,13 @@ function rkSnapshotHtml(rk) {
 
 function tfCardHtml(tfEntry) {
   var tf = tfEntry.tf;
-  var inner = '<div class="tf-name">' + esc(tf) + "</div>";
+  var ftrend = null;
+  if (tfEntry.swing && tfEntry.swing.max_target != null && tfEntry.swing.deepest_level_price != null) {
+    ftrend = tfEntry.swing.max_target > tfEntry.swing.deepest_level_price ? "up"
+      : tfEntry.swing.max_target < tfEntry.swing.deepest_level_price ? "down" : null;
+  }
+  var trendBadge = ftrend ? '<span class="tf-trend ' + ftrend + '">' + (ftrend === "up" ? "上升" : "下降") + "</span>" : "";
+  var inner = '<div class="tf-name"><span>' + esc(tf) + "</span>" + trendBadge + "</div>";
   if (tfEntry.status === "warming_up") {
     inner += '<div class="tf-empty">摆动未确认</div>';
     if (tfEntry.reason) inner += '<div class="tf-note">' + esc(tfEntry.reason) + "</div>";

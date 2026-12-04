@@ -31,6 +31,7 @@ h1 { font-size: 18px; margin: 0; }
 .meta .err { color: var(--red); }
 .settings { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; max-width: 1100px; margin: 10px auto 0; font-size: 13px; }
 #source-select { min-height: 32px; padding: 4px 8px; border-radius: 6px; border: 1px solid var(--border); background: var(--surface); color: var(--text); cursor: pointer; font-size: 14px; }
+#coin-select { min-height: 32px; padding: 4px 8px; border-radius: 6px; border: 1px solid var(--border); background: var(--surface); color: var(--text); cursor: pointer; font-size: 14px; max-width: 150px; }
 .coin-add { display: flex; gap: 6px; align-items: center; margin-left: auto; }
 .coin-add input { width: 90px; min-height: 32px; padding: 4px 8px; border-radius: 6px; border: 1px solid var(--border); background: var(--surface); color: var(--text); font-size: 13px; text-transform: uppercase; }
 .coin-add button { min-height: 32px; padding: 4px 12px; border-radius: 6px; border: 1px solid var(--accent); background: var(--accent); color: var(--accent-text); cursor: pointer; }
@@ -39,7 +40,7 @@ h1 { font-size: 18px; margin: 0; }
 .settings-msg.err { color: var(--red); }
 .coin-del { margin-left: 8px; font-size: 12px; min-height: 26px; padding: 2px 8px; border-radius: 6px; border: 1px solid var(--border); background: var(--surface); color: var(--muted); cursor: pointer; }
 main { padding: 12px 16px 32px; max-width: 1100px; margin: 0 auto; }
-.coin { background: var(--surface); border: 1px solid var(--border); border-radius: 10px; padding: 12px; margin-bottom: 16px; }
+.coin { background: var(--surface); border: 1px solid var(--border); border-radius: 10px; padding: 12px; margin-bottom: 16px; scroll-margin-top: 170px; }
 .coin-head { display: flex; flex-wrap: wrap; gap: 8px; align-items: baseline; margin-bottom: 10px; }
 .coin-sym { font-size: 18px; font-weight: 700; }
 .coin-inst { font-size: 13px; color: var(--muted); }
@@ -80,6 +81,10 @@ footer { max-width: 1100px; margin: 0 auto; padding: 0 16px 24px; font-size: 12p
       <option value="binance-spot">Binance 现货</option>
       <option value="us-stock">美股</option>
       <option value="cn-stock">A股</option>
+    </select>
+    <span>定位</span>
+    <select id="coin-select">
+      <option value="">选币种…</option>
     </select>
     <span class="coin-add"><input id="coin-input" type="text" placeholder="加币 如 SOL" maxlength="12" autocomplete="off"><button id="btn-addcoin" type="button">添加</button></span>
   </div>
@@ -218,10 +223,10 @@ function coinSectionHtml(symEntry) {
     '<span class="coin-price">' + fmtPrice(symEntry.price) + "</span>" +
     '<button class="coin-del" type="button" data-coin="' + esc(symEntry.symbol) + '">删除</button></div>';
   if (symEntry.status && symEntry.status !== "ok") {
-    return '<section class="coin">' + head + '<div class="coin-err">该币种数据异常，下轮扫描后恢复。</div></section>';
+    return '<section class="coin" id="coin-' + esc(symEntry.symbol) + '">' + head + '<div class="coin-err">该币种数据异常，下轮扫描后恢复。</div></section>';
   }
   var cards = (symEntry.timeframes || []).map(tfCardHtml).join("");
-  return '<section class="coin">' + head + judgmentHtml(symEntry) + '<div class="tf-grid">' + cards + "</div></section>";
+  return '<section class="coin" id="coin-' + esc(symEntry.symbol) + '">' + head + judgmentHtml(symEntry) + '<div class="tf-grid">' + cards + "</div></section>";
 }
 
 function renderSnapshot(snap) {
@@ -242,6 +247,13 @@ function renderSnapshot(snap) {
   var cur = ds.source || "";
   var sel = document.getElementById("source-select");
   if (sel && cur) sel.value = cur;
+  var coinSel = document.getElementById("coin-select");
+  if (coinSel) {
+    var opts = '<option value="">选币种…</option>' + symbols.map(function (s) {
+      return '<option value="' + esc(s.symbol) + '">' + esc(s.symbol) + "</option>";
+    }).join("");
+    coinSel.innerHTML = opts;
+  }
   var status = document.getElementById("status-line");
   var sc = snap.scanner || {};
   var parts = [];
@@ -401,6 +413,13 @@ function removeCoin(coin) {
 }
 document.getElementById("source-select").addEventListener("change", function (e) {
   setSource(e.target.value);
+});
+document.getElementById("coin-select").addEventListener("change", function (e) {
+  var sym = e.target.value;
+  if (!sym) return;
+  var el = document.getElementById("coin-" + sym);
+  if (el) el.scrollIntoView({ behavior: "smooth", block: "start" });
+  e.target.value = "";
 });
 document.getElementById("btn-addcoin").addEventListener("click", addCoin);
 document.getElementById("coin-input").addEventListener("keydown", function (e) {

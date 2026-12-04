@@ -1788,7 +1788,16 @@ def run_cycle(base_dir, dry_run=False, log=True):
                                              (weekly_complete and weekly_weeks)
                                              else None)
                                 else:
-                                    _bars = bars[-OSC_WINDOW:]
+                                    # Use the FULL fetched bars, not the
+                                    # Fib-sliced `bars`: 15m/1H are
+                                    # synthesis sources, so `bars` was cut
+                                    # to 360 above, but the osc needs the
+                                    # whole 900-bar history to converge to
+                                    # the chart's averages. Synthesized TFs
+                                    # (45m/3h) have no native cache entry
+                                    # and fall back to their aggregated bars.
+                                    _full = native_cache.get(tf, bars)
+                                    _bars = _full[-OSC_WINDOW:]
                                 _st = (osc_mod.compute_osc_status(_bars)
                                        if _bars else None)
                                 if _st is not None:

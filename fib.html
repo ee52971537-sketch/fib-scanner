@@ -213,13 +213,16 @@ function fetchJson(url) {
     return r.json();
   });
 }
-function loadSnapshot() {
-  var btn = document.getElementById("btn-refresh");
-  btn.disabled = true;
+function fetchSnapshot() {
   // Primary: the snapshot next to this page (serv00 layout).
   // Fallback: the copy bundled with the Muse preview of this page.
   return fetchJson("dashboard_snapshot.json")
-    .catch(function () { return fetchJson("assets/dashboard_snapshot.json"); })
+    .catch(function () { return fetchJson("assets/dashboard_snapshot.json"); });
+}
+function loadSnapshot() {
+  var btn = document.getElementById("btn-refresh");
+  btn.disabled = true;
+  return fetchSnapshot()
     .then(function (snap) {
       renderSnapshot(snap);
       hasRendered = true;
@@ -237,7 +240,65 @@ function loadSnapshot() {
     .then(function () { btn.disabled = false; });
 }
 
-document.getElementById("btn-refresh").addEventListener("click", loadSnapshot);
+// Live refresh: the button triggers a fresh scan on the server
+// (refresh.php runs refresh_scan.sh in the background), then polls until
+// the snapshot's generated_at advances. A full scan takes ~30s.
+function refreshLive() {
+  var btn = document.getElementById("btn-refresh");
+  var status = document.getElementById("status-line");
+  btn.disabled = true;
+  status.className = "";
+  status.textContent = "正在扫描最新数据，约 30 秒…";
+  var lastGen = null;
+  var tries = 0;
+  var maxTries = 14; // ~70s
+  fetchSnapshot()
+    .catch(function () { return null; })
+    .then(function (snap) {
+      lastGen = snap && snap.generated_at ? snap.generated_at : null;
+      return fetch("refresh.php", { cache: "no-store" })
+        .then(function (r) { if (!r.ok) throw new Error("HTTP " + r.status); return r.json(); })
+        .catch(function () { return null; });
+    })
+    .then(function (trig) {
+      if (!trig) {
+        status.textContent = "触发扫描失败（refresh.php 不可用），已显示当前快照。";
+        status.className = "err";
+        btn.disabled = false;
+        return loadSnapshot();
+      }
+      (function poll() {
+        tries++;
+        fetchSnapshot().then(function (snap) {
+          var gen = snap && snap.generated_at ? snap.generated_at : null;
+          if (gen && gen !== lastGen) {
+            renderSnapshot(snap);
+            hasRendered = true;
+            status.className = "";
+            status.textContent = "已更新到最新";
+            btn.disabled = false;
+          } else if (tries < maxTries) {
+            setTimeout(poll, 5000);
+          } else {
+            renderSnapshot(snap);
+            hasRendered = true;
+            status.className = "";
+            status.textContent = "扫描还在跑，已显示当前最新快照。";
+            btn.disabled = false;
+          }
+        }).catch(function () {
+          if (tries < maxTries) {
+            setTimeout(poll, 5000);
+          } else {
+            btn.disabled = false;
+            loadSnapshot();
+          }
+        });
+      })();
+    });
+}
+
+document.getElementById("btn-refresh").addEventListener("click", refreshLive);
 loadSnapshot();
 setInterval(loadSnapshot, 5 * 60 * 1000);
 </script>

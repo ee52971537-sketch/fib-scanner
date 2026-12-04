@@ -285,6 +285,67 @@ def load_datasource(base_dir):
     return DEFAULT_SOURCE
 
 
+# ---------------------------------------------------------------- per-source watchlists
+# Watchlists are PER SOURCE (Liu 2026-12-04: "能不能分好类呀？该接口只对
+# 应该接口里的内容。A股里没有这些"): switching to A-shares must not keep
+# showing BTC/ETH, which do not exist on that market (Sina returns 0 bars
+# -> every timeframe "摆动未确认"). Each source has its own symbol list;
+# the scan cycle uses ONLY the active source's list, and an empty list
+# means an empty board (never fall back to another source's symbols).
+# The four crypto sources share the same coins (a coin exists on all of
+# them); the two stock sources start empty and get their own tickers.
+CRYPTO_SOURCES = ("okx-swap", "okx-spot", "binance-swap", "binance-spot")
+STOCK_SOURCES = ("us-stock", "cn-stock")
+ALL_SOURCES = CRYPTO_SOURCES + STOCK_SOURCES
+
+
+def default_watchlist():
+    """Fresh per-source watchlist: [ETH] on the four crypto sources,
+    empty stock lists."""
+    sources = {s: ["ETH"] for s in CRYPTO_SOURCES}
+    for s in STOCK_SOURCES:
+        sources[s] = []
+    return {"sources": sources}
+
+
+def migrate_watchlist(data):
+    """Normalize any watchlist.json content to the per-source format.
+    Returns {"sources": {source_id: [SYMBOLS...]}} or None if the input
+    is unusable. Old formats: a flat list ["BTC", "ETH"] or a dict
+    {"symbols": [...]} -> that list becomes the four crypto sources'
+    list; stock sources start empty. Already-new dicts are normalized
+    (missing keys filled with [], symbols upper-cased)."""
+    if isinstance(data, list):
+        symbols = [str(s).strip().upper() for s in data if str(s).strip()]
+        if not symbols:
+            return None
+        sources = {s: list(symbols) for s in CRYPTO_SOURCES}
+        for s in STOCK_SOURCES:
+            sources[s] = []
+        return {"sources": sources}
+    if isinstance(data, dict):
+        if isinstance(data.get("sources"), dict):
+            src = data["sources"]
+            out = {}
+            for sid in ALL_SOURCES:
+                lst = src.get(sid)
+                if not isinstance(lst, list):
+                    lst = []
+                out[sid] = [str(s).strip().upper() for s in lst
+                            if str(s).strip()]
+            return {"sources": out}
+        if isinstance(data.get("symbols"), list):
+            symbols = [str(s).strip().upper() for s in data["symbols"]
+                       if str(s).strip()]
+            if not symbols:
+                return None
+            sources = {s: list(symbols) for s in CRYPTO_SOURCES}
+            for s in STOCK_SOURCES:
+                sources[s] = []
+            return {"sources": sources}
+    return None
+
+
 # ---------------------------------------------------------------- OKX fetch
 
 def okx_fetch_page(inst_id, bar, limit=300, after=None):
@@ -1445,16 +1506,35 @@ def run_cycle(base_dir, dry_run=False, log=True):
             else:
                 log_line(base_dir, msg)
 
+    # Active data source (Liu 2026-12-03 15:07): read fresh every cycle
+    # from datasource.json (the dashboard's set-source action writes it).
+    source_id = load_datasource(base_dir)
+    adapter = get_adapter(source_id)
+
+    # Per-source watchlist (Liu 2026-12-04): this cycle scans ONLY the
+    # active source's symbols. An empty list means an empty board for
+    # this source — never fall back to another source's symbols.
     watchlist_path = os.path.join(base_dir, "watchlist.json")
     watchlist = load_json(watchlist_path, None)
-    if not watchlist or not watchlist.get("symbols"):
-        watchlist = {"symbols": ["ETH"],
-                     "updated_at": generated_at}
+    migrated = migrate_watchlist(watchlist)
+    if migrated is None:
+        migrated = default_watchlist()
         if not dry_run:
             atomic_write(watchlist_path,
-                         json.dumps(watchlist, ensure_ascii=False, indent=2))
-            emit("watchlist.json missing/empty; created default [ETH]")
-    symbols_raw = watchlist["symbols"]
+                         json.dumps({**migrated, "updated_at": generated_at},
+                                    ensure_ascii=False, indent=2))
+            emit("watchlist.json missing/empty; created default [ETH] "
+                 "(crypto sources)")
+    elif not (isinstance(watchlist, dict)
+              and isinstance(watchlist.get("sources"), dict)):
+        # Old format (flat list or {"symbols": [...]}): persist the
+        # per-source migration once so the file converges.
+        if not dry_run:
+            atomic_write(watchlist_path,
+                         json.dumps({**migrated, "updated_at": generated_at},
+                                    ensure_ascii=False, indent=2))
+            emit("watchlist.json migrated to per-source format")
+    symbols_raw = migrated["sources"].get(source_id, [])
     state_path = os.path.join(base_dir, "state.json")
     state = load_json(state_path, {}) if not dry_run else load_json(state_path, {})
     reported = state.get("reported", {}) if isinstance(state, dict) else {}
@@ -1465,16 +1545,12 @@ def run_cycle(base_dir, dry_run=False, log=True):
     swing_opps = state.get("swing_opps", {}) if isinstance(state, dict) else {}
     if not isinstance(swing_opps, dict):
         swing_opps = {}
-    # Active data source (Liu 2026-12-03 15:07): read fresh every cycle
-    # from datasource.json (the dashboard's set-source action writes it).
     # A source switch is a different data regime (different prices and
     # swing_ids) -> treat as a cold start for alerts: drop persisted
     # swing records so old touches backfill and NEVER alert on the new
     # source. Reuses the existing cold-start path (persisted is None).
     # `reported` keys carry the old regime's swing_ids and simply never
     # match the new ones; they are harmless and kept.
-    source_id = load_datasource(base_dir)
-    adapter = get_adapter(source_id)
     prev_source = state.get("datasource") if isinstance(state, dict) else None
     if prev_source is not None and prev_source != source_id:
         emit("datasource changed %s -> %s; resetting swing_opps "

@@ -59,6 +59,8 @@ main { padding: 12px 16px 32px; max-width: 1100px; margin: 0 auto; }
 .tf-empty { font-size: 15px; color: var(--faint); padding: 6px 0; }
 .tf-note { font-size: 12px; color: var(--faint); }
 .path-chart { width: 100%; height: 120px; display: block; margin: 4px 0; }
+.rk-chart { width: 100%; height: 120px; display: block; margin: 2px 0 4px; background: #131722; border-radius: 4px; }
+.rk-label { font-size: 12px; color: var(--faint); margin-top: 6px; }
 .osc-row { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; font-size: 13px; border-top: 1px solid var(--border-soft); padding-top: 8px; margin-top: 4px; }
 .osc-sep { color: var(--border); }
 .osc-badge { color: #fff; border-radius: 4px; padding: 1px 6px; font-weight: 700; }
@@ -174,6 +176,84 @@ function oscRowHtml(osc) {
     rsiHtml + '<span class="osc-sep">|</span>' + flowHtml + "</div>";
 }
 
+// 白线+月湾快照 (Liu 2026-12-04, v4 demo approved): Keltner basis
+// (white line, solid) + Radius band (moon bay, 4-layer gradient fill)
+// + close-price line + current-price dot. Same geometry as the v4 demo
+// (demo-white-moon-v4.html). Renders for EVERY timeframe that has a
+// radius_keltner field in the snapshot, framework or not.
+function rkSnapshotHtml(rk) {
+  if (!rk || !rk.closes || !rk.closes.length) return "";
+  var basis = rk.basis || [], sband = rk.sband || [], band1 = rk.band1 || [],
+      closes = rk.closes || [], trend = rk.trend || [];
+  var n = closes.length;
+  var W = 320, H = 120, PL = 4, PR = 4, PT = 8, PB = 8;
+  var ymin = Infinity, ymax = -Infinity, i, k, v;
+  function scan(arr) {
+    for (k = 0; k < arr.length; k++) {
+      v = arr[k];
+      if (v === null || v === undefined || Number.isNaN(v)) continue;
+      if (v < ymin) ymin = v;
+      if (v > ymax) ymax = v;
+    }
+  }
+  scan(closes); scan(basis); scan(sband); scan(band1);
+  if (!(ymax > ymin)) return "";
+  var pad = (ymax - ymin) * 0.08;
+  ymin -= pad; ymax += pad;
+  function X(idx) { return n === 1 ? W / 2 : PL + idx * (W - PL - PR) / (n - 1); }
+  function Y(p) { return PT + (ymax - p) / (ymax - ymin) * (H - PT - PB); }
+  function line(arr, color, width, dash) {
+    var pts = [];
+    for (k = 0; k < arr.length; k++) {
+      v = arr[k];
+      if (v === null || v === undefined || Number.isNaN(v)) continue;
+      pts.push(X(k).toFixed(1) + "," + Y(v).toFixed(1));
+    }
+    if (pts.length < 2) return "";
+    var out = '<polyline points="' + pts.join(" ") + '" fill="none" stroke="' + color + '" stroke-width="' + width + '"';
+    if (dash) out += ' stroke-dasharray="' + dash + '"';
+    return out + "/>";
+  }
+  function interp(a, b, f) {
+    var out = [];
+    for (k = 0; k < n; k++) {
+      var av = a[k], bv = b[k];
+      if (av === null || av === undefined || bv === null || bv === undefined) { out.push(null); continue; }
+      out.push(av + (bv - av) * f);
+    }
+    return out;
+  }
+  var g1 = interp(sband, band1, 0.25), g2 = interp(sband, band1, 0.5), g3 = interp(sband, band1, 0.75);
+  var layers = [[sband, g1, 0.28], [g1, g2, 0.20], [g2, g3, 0.12], [g3, band1, 0.04]];
+  var s = '<svg viewBox="0 0 ' + W + ' ' + H + '" class="rk-chart" preserveAspectRatio="none" aria-hidden="true">';
+  layers.forEach(function (layer) {
+    var top = layer[0], bot = layer[1], op = layer[2];
+    i = 0;
+    while (i < n) {
+      var tv = top[i], bv = bot[i], tr = trend[i];
+      if (tv === null || tv === undefined || bv === null || bv === undefined || tr === null || tr === undefined) { i++; continue; }
+      var j = i;
+      while (j < n && trend[j] === tr && top[j] !== null && top[j] !== undefined && bot[j] !== null && bot[j] !== undefined) j++;
+      var pts = [];
+      for (k = i; k < j; k++) pts.push(X(k).toFixed(1) + "," + Y(top[k]).toFixed(1));
+      for (k = j - 1; k >= i; k--) pts.push(X(k).toFixed(1) + "," + Y(bot[k]).toFixed(1));
+      var color = tr === 1 ? "#54b6d4" : "#cf2b2b";
+      s += '<polygon points="' + pts.join(" ") + '" fill="' + color + '" opacity="' + op + '"/>';
+      i = j;
+    }
+  });
+  s += line(sband, "#787b86", 1.2);
+  s += line(band1, "#ffffff", 1.2, "4 3");
+  s += line(closes, "#f0b90b", 1.2);
+  s += line(basis, "#ffffff", 2.5);
+  var lastClose = closes[n - 1];
+  if (lastClose !== null && lastClose !== undefined) {
+    s += '<circle cx="' + X(n - 1).toFixed(1) + '" cy="' + Y(lastClose).toFixed(1) + '" r="3" fill="#d93025"/>';
+  }
+  s += "</svg>";
+  return '<div class="rk-label">白线 · 月湾</div>' + s;
+}
+
 function tfCardHtml(tfEntry) {
   var tf = tfEntry.tf;
   var inner = '<div class="tf-name">' + esc(tf) + "</div>";
@@ -196,6 +276,7 @@ function tfCardHtml(tfEntry) {
       deepest_level_price: sw.deepest_level_price, farthest_level_price: sw.farthest_level_price });
     if (sw.osc_status) inner += oscRowHtml(sw.osc_status);
   }
+  if (tfEntry.radius_keltner) inner += rkSnapshotHtml(tfEntry.radius_keltner);
   return '<div class="tf-card">' + inner + "</div>";
 }
 

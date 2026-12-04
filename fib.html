@@ -249,12 +249,33 @@ function rkSnapshotHtml(rk) {
   s += line(band1, "#ffffff", 1.2, "4 3");
   s += line(closes, "#f0b90b", 1.2);
   s += line(basis, "#ffffff", 2.5);
+  // Framework-start blue dot (Liu 2026-12-05): same blue dot as the
+  // upper Fib path chart's path[0] (rectangle left edge), so the two
+  // charts correspond one-to-one. Only when the framework start falls
+  // inside this 120-bar window.
+  var fwIdx = (rk.fw_start_idx === null || rk.fw_start_idx === undefined) ? null : rk.fw_start_idx;
+  if (fwIdx !== null && fwIdx >= 0 && fwIdx < n) {
+    var fwClose = closes[fwIdx];
+    if (fwClose !== null && fwClose !== undefined) {
+      s += '<circle cx="' + X(fwIdx).toFixed(1) + '" cy="' + Y(fwClose).toFixed(1) + '" r="3" fill="#1a73e8"/>';
+    }
+  }
   var lastClose = closes[n - 1];
   if (lastClose !== null && lastClose !== undefined) {
     s += '<circle cx="' + X(n - 1).toFixed(1) + '" cy="' + Y(lastClose).toFixed(1) + '" r="3" fill="#d93025"/>';
   }
   s += "</svg>";
-  return '<div class="rk-label">白线 · 月湾</div>' + s;
+  // Blue->red time distance (Liu 2026-12-05): hours from framework
+  // start to the current price. <1h -> minutes, <48h -> hours,
+  // >=48h -> days (1 decimal).
+  var durText = "";
+  var fwAgeH = rk.fw_age_h;
+  if (fwAgeH !== null && fwAgeH !== undefined && !Number.isNaN(fwAgeH)) {
+    if (fwAgeH < 1) durText = "蓝→红 " + Math.round(fwAgeH * 60) + "分钟";
+    else if (fwAgeH < 48) durText = "蓝→红 " + (Number.isInteger(fwAgeH) ? fwAgeH : fwAgeH.toFixed(1)) + "小时";
+    else durText = "蓝→红 " + (fwAgeH / 24).toFixed(1) + "天";
+  }
+  return '<div class="rk-label">白线 · 月湾' + (durText ? " · " + durText : "") + "</div>" + s;
 }
 
 function tfCardHtml(tfEntry) {

@@ -30,9 +30,7 @@ h1 { font-size: 18px; margin: 0; }
 .meta span { margin-right: 12px; }
 .meta .err { color: var(--red); }
 .settings { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; max-width: 1100px; margin: 10px auto 0; font-size: 13px; }
-.src-btn { min-height: 32px; padding: 4px 12px; border-radius: 6px; border: 1px solid var(--border); background: var(--surface); color: var(--text); cursor: pointer; }
-.src-btn.active { border-color: var(--accent); background: var(--accent); color: var(--accent-text); }
-.src-btn:disabled { opacity: .5; cursor: default; }
+#source-select { min-height: 32px; padding: 4px 8px; border-radius: 6px; border: 1px solid var(--border); background: var(--surface); color: var(--text); cursor: pointer; font-size: 14px; }
 .coin-add { display: flex; gap: 6px; align-items: center; margin-left: auto; }
 .coin-add input { width: 90px; min-height: 32px; padding: 4px 8px; border-radius: 6px; border: 1px solid var(--border); background: var(--surface); color: var(--text); font-size: 13px; text-transform: uppercase; }
 .coin-add button { min-height: 32px; padding: 4px 12px; border-radius: 6px; border: 1px solid var(--accent); background: var(--accent); color: var(--accent-text); cursor: pointer; }
@@ -75,9 +73,14 @@ footer { max-width: 1100px; margin: 0 auto; padding: 0 16px 24px; font-size: 12p
   <div class="meta"><span id="last-updated">正在加载…</span><span id="source-line"></span><span id="status-line"></span></div>
   <div class="settings">
     <span>数据源</span>
-    <button class="src-btn" type="button" data-source="okx-swap">OKX 永续</button>
-    <button class="src-btn" type="button" data-source="okx-spot">OKX 现货</button>
-    <button class="src-btn" type="button" data-source="binance-swap">Binance 永续</button>
+    <select id="source-select">
+      <option value="okx-swap">OKX 永续</option>
+      <option value="okx-spot">OKX 现货</option>
+      <option value="binance-swap">Binance 永续</option>
+      <option value="binance-spot">Binance 现货</option>
+      <option value="us-stock">美股</option>
+      <option value="cn-stock">A股</option>
+    </select>
     <span class="coin-add"><input id="coin-input" type="text" placeholder="加币 如 SOL" maxlength="12" autocomplete="off"><button id="btn-addcoin" type="button">添加</button></span>
   </div>
   <div class="settings-msg" id="settings-msg"></div>
@@ -237,10 +240,8 @@ function renderSnapshot(snap) {
   var ds = snap.datasource || {};
   src.textContent = ds.display_name ? "数据源 " + ds.display_name : "";
   var cur = ds.source || "";
-  Array.prototype.forEach.call(document.querySelectorAll(".src-btn"), function (b) {
-    if (b.getAttribute("data-source") === cur) b.classList.add("active");
-    else b.classList.remove("active");
-  });
+  var sel = document.getElementById("source-select");
+  if (sel && cur) sel.value = cur;
   var status = document.getElementById("status-line");
   var sc = snap.scanner || {};
   var parts = [];
@@ -398,8 +399,8 @@ function removeCoin(coin) {
   if (!window.confirm("确定删除 " + coin + " 吗？")) return;
   callSettings({ action: "removecoin", coin: coin }, "已提交删除 " + coin + "。");
 }
-Array.prototype.forEach.call(document.querySelectorAll(".src-btn"), function (b) {
-  b.addEventListener("click", function () { setSource(b.getAttribute("data-source")); });
+document.getElementById("source-select").addEventListener("change", function (e) {
+  setSource(e.target.value);
 });
 document.getElementById("btn-addcoin").addEventListener("click", addCoin);
 document.getElementById("coin-input").addEventListener("keydown", function (e) {

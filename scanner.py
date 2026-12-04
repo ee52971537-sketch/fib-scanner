@@ -1941,7 +1941,11 @@ def run_cycle(base_dir, dry_run=False, log=True):
                         # red dot = current price (last bar). fw_start_idx
                         # is the framework-start bar's index inside the
                         # radius_keltner 120-bar window; fw_age_h is the
-                        # hours from framework start to the last bar.
+                        # hours from framework start to the last bar
+                        # (kept for compatibility); fw_age_min is the
+                        # same span in exact integer minutes (Liu
+                        # 2026-12-05: hours alone are too coarse on 5m,
+                        # show hours+minutes below 48h).
                         # Uses recon's deepest_touch_time (the FIRST
                         # touch), NOT swing_rec's — swing_rec's is "now"
                         # when the price is currently touching the level.
@@ -1973,9 +1977,13 @@ def run_cycle(base_dir, dry_run=False, log=True):
                                     _rk["fw_age_h"] = round(
                                         (bars[-1]["ts"] - _fw_ts)
                                         / 3600000.0, 1)
+                                    _rk["fw_age_min"] = int(round(
+                                        (bars[-1]["ts"] - _fw_ts)
+                                        / 60000.0))
                                 else:
                                     _rk["fw_start_idx"] = None
                                     _rk["fw_age_h"] = None
+                                    _rk["fw_age_min"] = None
                             except Exception as e:
                                 emit("WARN fw %s %s: %s"
                                      % (symbol, tf, e))

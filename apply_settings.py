@@ -1,0 +1,139 @@
+#!/usr/bin/env python3
+"""Apply a settings request queued by settings.php (serv00 page).
+
+Reads /tmp/fib-settings-walterh.request (JSON: {ts, action, ...}), validates
+and applies it, then queues a refresh scan so the snapshot (and the page)
+reflects the change within ~2 min. Called by check_settings.sh (1-min cron).
+
+Actions:
+  setsource  {source: okx-swap|okx-spot|binance-swap} -> datasource.json
+  addcoin    {coin: BTC}  -> validate against the CURRENT source's adapter,
+                            then append to watchlist.json (no duplicates).
+  removecoin {coin: BTC}  -> remove from watchlist.json (keep at least 1).
+
+Only the current source's adapter is used for validation, so a coin is
+accepted only if it exists on the source the scanner is actually using.
+Network failure during validation -> coin is NOT added (never guess).
+All outcomes are logged to settings.log; nothing here raises.
+"""
+import json
+import os
+import sys
+import time
+
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, BASE_DIR)
+import scanner  # noqa: E402  (uses scanner's adapters + load helpers)
+
+TRIGGER = "/tmp/fib-settings-walterh.request"
+REFRESH_TRIGGER = "/tmp/fib-refresh-walterh.request"
+LOG_PATH = os.path.join(BASE_DIR, "settings.log")
+
+
+def log(msg):
+    line = "%s %s\n" % (scanner.now_iso(), msg)
+    try:
+        with open(LOG_PATH, "a", encoding="utf-8") as f:
+            f.write(line)
+        # keep the log bounded
+        with open(LOG_PATH, "r", encoding="utf-8") as f:
+            lines = f.readlines()
+        if len(lines) > 200:
+            with open(LOG_PATH, "w", encoding="utf-8") as f:
+                f.writelines(lines[-200:])
+    except OSError:
+        pass
+    print(line, end="", flush=True)
+
+
+def load_json_file(path, default):
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return default
+
+
+def save_json_file(path, data):
+    scanner.atomic_write(path, json.dumps(data, ensure_ascii=False, indent=2))
+
+
+def queue_refresh():
+    """Ask the 1-min refresh checker to run a scan, so the page shows the
+    new settings quickly (otherwise the next 5-min cron cycle)."""
+    try:
+        with open(REFRESH_TRIGGER, "w", encoding="utf-8") as f:
+            f.write(str(int(time.time())))
+    except OSError:
+        pass
+
+
+def main():
+    req = load_json_file(TRIGGER, None)
+    if not isinstance(req, dict) or not req.get("action"):
+        return 0
+    action = req["action"]
+    changed = False
+    if action == "setsource":
+        source = req.get("source")
+        if source in scanner.ADAPTERS:
+            save_json_file(os.path.join(BASE_DIR, "datasource.json"),
+                           {"source": source,
+                            "updated_at": scanner.now_iso()})
+            log("setsource -> %s" % source)
+            changed = True
+        else:
+            log("setsource rejected: bad source %r" % (source,))
+    elif action in ("addcoin", "removecoin"):
+        coin = (req.get("coin") or "").strip().upper()
+        if not coin or not coin.isalnum() or len(coin) > 12:
+            log("%s rejected: bad coin %r" % (action, req.get("coin")))
+            return 0
+        wl_path = os.path.join(BASE_DIR, "watchlist.json")
+        wl = load_json_file(wl_path, None)
+        symbols = []
+        if isinstance(wl, dict) and isinstance(wl.get("symbols"), list):
+            symbols = [str(s).upper() for s in wl["symbols"]]
+        if action == "addcoin":
+            if coin in symbols:
+                log("addcoin %s: already in watchlist" % coin)
+                return 0
+            # Validate against the CURRENT source (the one the scanner uses).
+            source_id = scanner.load_datasource(BASE_DIR)
+            adapter = scanner.get_adapter(source_id)
+            try:
+                ok = adapter["validate"](coin)
+            except Exception as e:
+                log("addcoin %s: validation error (%s); not added" % (coin, e))
+                return 0
+            if not ok:
+                log("addcoin %s: not on %s; rejected"
+                    % (coin, adapter["display_name"]))
+                return 0
+            symbols.append(coin)
+            save_json_file(wl_path, {"symbols": symbols,
+                                     "updated_at": scanner.now_iso()})
+            log("addcoin %s (source %s)" % (coin, source_id))
+            changed = True
+        else:  # removecoin
+            if coin not in symbols:
+                log("removecoin %s: not in watchlist" % coin)
+                return 0
+            if len(symbols) <= 1:
+                log("removecoin %s: refused, at least 1 coin must remain" % coin)
+                return 0
+            symbols = [s for s in symbols if s != coin]
+            save_json_file(wl_path, {"symbols": symbols,
+                                     "updated_at": scanner.now_iso()})
+            log("removecoin %s" % coin)
+            changed = True
+    else:
+        log("unknown action %r" % (action,))
+        return 0
+    if changed:
+        queue_refresh()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

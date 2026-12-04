@@ -6,10 +6,17 @@ and applies it, then queues a refresh scan so the snapshot (and the page)
 reflects the change within ~2 min. Called by check_settings.sh (1-min cron).
 
 Actions:
-  setsource  {source: okx-swap|okx-spot|binance-swap} -> datasource.json
+  setsource  {source: ...} -> datasource.json
   addcoin    {coin: BTC}  -> validate against the CURRENT source's adapter,
-                            then append to watchlist.json (no duplicates).
-  removecoin {coin: BTC}  -> remove from watchlist.json (keep at least 1).
+                            then append to THAT source's list in
+                            watchlist.json (no duplicates).
+  removecoin {coin: BTC}  -> remove from the CURRENT source's list only
+                            (keep at least 1 symbol on that source).
+
+watchlist.json is per-source (Liu 2026-12-04): {"sources":
+{source_id: [symbols...]}} — each source only ever shows its own symbols.
+Old formats (flat list / {"symbols": [...]}) are migrated on load (the
+list becomes the four crypto sources' list; stock sources start empty).
 
 Only the current source's adapter is used for validation, so a coin is
 accepted only if it exists on the source the scanner is actually using.
@@ -86,20 +93,25 @@ def main():
             log("setsource rejected: bad source %r" % (source,))
     elif action in ("addcoin", "removecoin"):
         coin = (req.get("coin") or "").strip().upper()
-        if not coin or not coin.isalnum() or len(coin) > 12:
+        # Dots allowed for US tickers (BRK.B); existence is validated
+        # against the live source below, so this is only a format guard.
+        if (not coin or len(coin) > 12
+                or not coin.replace(".", "").isalnum()):
             log("%s rejected: bad coin %r" % (action, req.get("coin")))
             return 0
         wl_path = os.path.join(BASE_DIR, "watchlist.json")
         wl = load_json_file(wl_path, None)
-        symbols = []
-        if isinstance(wl, dict) and isinstance(wl.get("symbols"), list):
-            symbols = [str(s).upper() for s in wl["symbols"]]
+        migrated = scanner.migrate_watchlist(wl)
+        if migrated is None:
+            migrated = scanner.default_watchlist()
+        sources = migrated["sources"]
+        # The CURRENT source only (the one the scanner is using).
+        source_id = scanner.load_datasource(BASE_DIR)
+        symbols = sources.get(source_id, [])
         if action == "addcoin":
             if coin in symbols:
-                log("addcoin %s: already in watchlist" % coin)
+                log("addcoin %s: already on %s" % (coin, source_id))
                 return 0
-            # Validate against the CURRENT source (the one the scanner uses).
-            source_id = scanner.load_datasource(BASE_DIR)
             adapter = scanner.get_adapter(source_id)
             try:
                 ok = adapter["validate"](coin)
@@ -111,21 +123,23 @@ def main():
                     % (coin, adapter["display_name"]))
                 return 0
             symbols.append(coin)
-            save_json_file(wl_path, {"symbols": symbols,
+            sources[source_id] = symbols
+            save_json_file(wl_path, {"sources": sources,
                                      "updated_at": scanner.now_iso()})
             log("addcoin %s (source %s)" % (coin, source_id))
             changed = True
         else:  # removecoin
             if coin not in symbols:
-                log("removecoin %s: not in watchlist" % coin)
+                log("removecoin %s: not on %s" % (coin, source_id))
                 return 0
             if len(symbols) <= 1:
-                log("removecoin %s: refused, at least 1 coin must remain" % coin)
+                log("removecoin %s: refused, at least 1 symbol must remain "
+                    "on %s" % (coin, source_id))
                 return 0
-            symbols = [s for s in symbols if s != coin]
-            save_json_file(wl_path, {"symbols": symbols,
+            sources[source_id] = [s for s in symbols if s != coin]
+            save_json_file(wl_path, {"sources": sources,
                                      "updated_at": scanner.now_iso()})
-            log("removecoin %s" % coin)
+            log("removecoin %s (source %s)" % (coin, source_id))
             changed = True
     else:
         log("unknown action %r" % (action,))

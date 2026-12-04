@@ -933,6 +933,56 @@ def load_json(path, default):
         return default
 
 
+def compute_judgment(timeframes):
+    """Per-coin comprehensive judgment (Liu 2026-12-04).
+    Three lines only, rendered at the top of the coin's section:
+      上升趋势框架：N 个（tf, ...）
+      下降趋势框架：N 个（tf, ...）
+      综合趋势：大周期<下降/上升>，小周期<上升/下降>。
+    A framework's trend is the direction it displays: from its framework
+    level price to its max target (23.6%). Only 78.6% / 61.8% / 50% can
+    be a framework level. Large = 15m and above; small = 5m (the scalp
+    timeframe). Large trend = majority of large frameworks; small trend =
+    the 5m framework's trend. Returns None when no framework is shown.
+    """
+    order = [t[0] for t in TIMEFRAMES]
+    fw = []
+    for tf_e in timeframes:
+        sw = tf_e.get("swing") or {}
+        dl = sw.get("deepest_level")
+        if dl not in ("78.6%", "61.8%", "50%"):
+            continue
+        lv = sw.get("deepest_level_price")
+        mt = sw.get("max_target")
+        if lv is None or mt is None:
+            continue
+        trend = "up" if mt > lv else ("down" if mt < lv else None)
+        if trend is None:
+            continue
+        fw.append((tf_e.get("tf"), trend))
+    if not fw:
+        return None
+    fw.sort(key=lambda x: order.index(x[0]) if x[0] in order else 99)
+    up_tfs = [t for t, tr in fw if tr == "up"]
+    down_tfs = [t for t, tr in fw if tr == "down"]
+    large = [(t, tr) for t, tr in fw if t != "5m"]
+    small = [(t, tr) for t, tr in fw if t == "5m"]
+    large_trend = None
+    if large:
+        n_up = sum(1 for _, tr in large if tr == "up")
+        n_down = len(large) - n_up
+        large_trend = "up" if n_up > n_down else ("down" if n_down > n_up else None)
+    small_trend = small[0][1] if small else None
+    return {
+        "up_count": len(up_tfs),
+        "up_tfs": up_tfs,
+        "down_count": len(down_tfs),
+        "down_tfs": down_tfs,
+        "large_trend": large_trend,
+        "small_trend": small_trend,
+    }
+
+
 def run_cycle(base_dir, dry_run=False, log=True):
     started = time.time()
     gen_dt = datetime.now(CST)
@@ -1333,6 +1383,11 @@ def run_cycle(base_dir, dry_run=False, log=True):
             sym_entry["status"] = "invalid"
             last_error = "%s: %s" % (symbol, e)
             emit("ERROR %s" % last_error)
+        # Comprehensive judgment (Liu 2026-12-04): per-coin trend counts.
+        try:
+            sym_entry["judgment"] = compute_judgment(sym_entry["timeframes"])
+        except Exception:
+            sym_entry["judgment"] = None
         symbols_out.append(sym_entry)
 
     # Opportunities list REMOVED from the snapshot (Liu 2026-12-03 10:50):

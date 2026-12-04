@@ -241,8 +241,9 @@ function loadSnapshot() {
 }
 
 // Live refresh: the button triggers a fresh scan on the server
-// (refresh.php runs refresh_scan.sh in the background), then polls until
-// the snapshot's generated_at advances. A full scan takes ~30s.
+// (refresh.php runs refresh_scan.sh in the background, or queues a
+// trigger for the 1-min cron checker), then polls until the snapshot's
+// generated_at advances. A full scan takes ~30s; a queued one up to ~2 min.
 function refreshLive() {
   var btn = document.getElementById("btn-refresh");
   var status = document.getElementById("status-line");
@@ -251,7 +252,7 @@ function refreshLive() {
   status.textContent = "正在扫描最新数据，约 30 秒…";
   var lastGen = null;
   var tries = 0;
-  var maxTries = 14; // ~70s
+  var maxTries = 24; // ~2 min
   fetchSnapshot()
     .catch(function () { return null; })
     .then(function (snap) {
@@ -261,11 +262,14 @@ function refreshLive() {
         .catch(function () { return null; });
     })
     .then(function (trig) {
-      if (!trig) {
+      if (!trig || (trig.status !== "triggered" && trig.status !== "queued")) {
         status.textContent = "触发扫描失败（refresh.php 不可用），已显示当前快照。";
         status.className = "err";
         btn.disabled = false;
         return loadSnapshot();
+      }
+      if (trig.status === "queued") {
+        status.textContent = "已排队，等扫描器接单（约 1 分钟）…";
       }
       (function poll() {
         tries++;

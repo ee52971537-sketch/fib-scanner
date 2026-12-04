@@ -6,7 +6,7 @@
 // it. Same pattern as refresh.php / check_refresh.sh.
 header('Content-Type: application/json');
 
-$allowed_sources = ['okx-swap', 'okx-spot', 'binance-swap'];
+$allowed_sources = ['okx-swap', 'okx-spot', 'binance-swap', 'binance-spot', 'us-stock', 'cn-stock'];
 $action = isset($_REQUEST['action']) ? (string)$_REQUEST['action'] : '';
 $req = ['ts' => time(), 'action' => $action];
 
@@ -19,8 +19,10 @@ if ($action === 'setsource') {
     $req['source'] = $source;
 } elseif ($action === 'addcoin' || $action === 'removecoin') {
     $coin = isset($_REQUEST['coin']) ? strtoupper(trim((string)$_REQUEST['coin'])) : '';
-    // Coin symbols: 2-12 letters/digits (BTC, ETH, SOL, DOGE, ...).
-    if (!preg_match('/^[A-Z0-9]{2,12}$/', $coin)) {
+    // Coin/stock symbols: 2-12 letters/digits, optional dot for US tickers
+    // (BTC, ETH, SOL, AAPL, BRK.B, SH600000, ...). Real existence is
+    // validated server-side by apply_settings.py against the live source.
+    if (!preg_match('/^[A-Z0-9.]{2,12}$/', $coin)) {
         echo json_encode(['status' => 'failed', 'error' => 'bad coin']);
         exit;
     }

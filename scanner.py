@@ -29,6 +29,10 @@ from datetime import datetime, timedelta, timezone
 # state files.
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import osc as osc_mod
+# White line + moon bay snapshot (Radius Trend + Keltner basis, verified
+# replication in radius_keltner.py; v4 demo approved by Liu 2026-12-04).
+# Same pattern: the scanner passes bars in; the module never fetches.
+import radius_keltner as rk_mod
 
 OKX_CANDLES_URL = "https://www.okx.com/api/v5/market/candles"
 OKX_HISTORY_CANDLES_URL = "https://www.okx.com/api/v5/market/history-candles"
@@ -1566,6 +1570,8 @@ def run_cycle(base_dir, dry_run=False, log=True):
     last_error = None
     osc_time = [0.0]   # seconds spent computing osc statuses this cycle
     osc_count = [0]    # framework timeframes that got a status row
+    rk_time = [0.0]    # seconds spent computing radius_keltner snapshots
+    rk_count = [0]     # timeframes that got a radius_keltner snapshot
     # cache native bars per symbol so 45m/3h reuse 15m/1H fetches
     for raw_symbol in symbols_raw:
         symbol, inst_id = normalize_symbol(raw_symbol, adapter)
@@ -1626,6 +1632,21 @@ def run_cycle(base_dir, dry_run=False, log=True):
                     # the osc below uses the full fetched history.
                     fib = compute_fib(bars[-FIB_WINDOW:], tf)
                     tf_entry["bars"] = len(bars)
+                    # ---- 白线+月湾 snapshot (Liu 2026-12-04, v4 demo
+                    # approved '算是可以') ----
+                    # Keltner basis (white line) + Radius band (moon bay)
+                    # for EVERY timeframe, framework or not. Uses the same
+                    # bars as the Fib — no extra network, no new dependency.
+                    # A failure here only drops this TF's snapshot.
+                    try:
+                        _rk0 = time.time()
+                        _rk = rk_mod.compute_radius_keltner(bars)
+                        if _rk is not None:
+                            tf_entry["radius_keltner"] = _rk
+                            rk_count[0] += 1
+                        rk_time[0] += time.time() - _rk0
+                    except Exception as e:
+                        emit("WARN rk %s %s: %s" % (symbol, tf, e))
                     if fib["status"] == "ok":
                         touched = detect_touches(fib)
                         tf_entry.update({
@@ -1967,9 +1988,10 @@ def run_cycle(base_dir, dry_run=False, log=True):
     }
     elapsed = time.time() - started
     emit("cycle done in %.1fs: %d symbol(s), %d new opportunit(ies), "
-         "osc_status %d row(s) in %.1fs, error=%s"
+         "osc_status %d row(s) in %.1fs, radius_keltner %d snapshot(s) "
+         "in %.1fs, error=%s"
          % (elapsed, len(symbols_out), len(new_opps),
-            osc_count[0], osc_time[0], last_error))
+            osc_count[0], osc_time[0], rk_count[0], rk_time[0], last_error))
     if dry_run:
         print(json.dumps(snapshot, ensure_ascii=False, indent=2))
         print("DRY-RUN: no files written. new opportunities: %d" % len(new_opps))

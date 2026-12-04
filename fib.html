@@ -36,6 +36,9 @@ main { padding: 12px 16px 32px; max-width: 1100px; margin: 0 auto; }
 .coin-inst { font-size: 13px; color: var(--muted); }
 .coin-price { font-size: 16px; font-weight: 700; margin-left: auto; }
 .coin-err { color: var(--red); font-size: 14px; padding: 8px 0; }
+.judge { border: 1px solid var(--border); border-radius: 8px; padding: 10px 12px; margin-bottom: 10px; background: var(--surface); }
+.judge-title { font-size: 14px; font-weight: 700; margin-bottom: 6px; }
+.judge-line { font-size: 14px; line-height: 1.7; }
 .tf-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(300px, 1fr)); gap: 10px; }
 @media (max-width: 360px) { .tf-grid { grid-template-columns: 1fr; } }
 .tf-card { border: 1px solid var(--border-soft); border-radius: 8px; padding: 10px 12px; background: var(--surface); }
@@ -169,6 +172,23 @@ function tfCardHtml(tfEntry) {
   return '<div class="tf-card">' + inner + "</div>";
 }
 
+function trendWord(tr) {
+  return tr === "down" ? "下降" : tr === "up" ? "上升" : "未定";
+}
+function judgmentHtml(symEntry) {
+  var j = symEntry.judgment;
+  if (!j) return "";
+  function tfList(list) {
+    return list && list.length ? "（" + list.map(esc).join("、") + "）" : "";
+  }
+  var html = '<div class="judge"><div class="judge-title">综合判断</div>';
+  html += '<div class="judge-line">上升趋势框架：' + j.up_count + " 个" + tfList(j.up_tfs) + "</div>";
+  html += '<div class="judge-line">下降趋势框架：' + j.down_count + " 个" + tfList(j.down_tfs) + "</div>";
+  html += '<div class="judge-line">综合趋势：大周期' + trendWord(j.large_trend) + "，小周期" + trendWord(j.small_trend) + "。</div>";
+  html += "</div>";
+  return html;
+}
+
 function coinSectionHtml(symEntry) {
   var head = '<div class="coin-head"><span class="coin-sym">' + esc(symEntry.symbol) + "</span>" +
     '<span class="coin-inst">' + esc(symEntry.instId) + " · " + esc(symEntry.exchange) + " · " +
@@ -178,7 +198,7 @@ function coinSectionHtml(symEntry) {
     return '<section class="coin">' + head + '<div class="coin-err">该币种数据异常，下轮扫描后恢复。</div></section>';
   }
   var cards = (symEntry.timeframes || []).map(tfCardHtml).join("");
-  return '<section class="coin">' + head + '<div class="tf-grid">' + cards + "</div></section>";
+  return '<section class="coin">' + head + judgmentHtml(symEntry) + '<div class="tf-grid">' + cards + "</div></section>";
 }
 
 function renderSnapshot(snap) {

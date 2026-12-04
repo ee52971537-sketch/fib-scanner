@@ -340,8 +340,16 @@ def compute_oscillator(bars):
                 if len(bear_vals) > 36:
                     bear_vals.pop()
                 prior = flow_hist[-36] if len(flow_hist) > 35 else NAN
-                bear_mean = _mean(bear_vals)
-                if not is_nan(bear_mean) and fv < bear_mean:
+                # NOTE (2026-12-04): the bear-list insertion compares
+                # against the BULL mean, not the bear mean — this is
+                # Lux's original logic (wrun line 597, Pine original),
+                # NOT a typo. An earlier port wrongly used the bear
+                # mean here, which made the dashboard's bear_avg drift
+                # from the chart's (ETH 15m: -17.26 vs -15.99) and
+                # miss bear big-money notes the chart shows. Liu
+                # trades from the chart, so the port must match it.
+                bull_mean = _mean(bull_vals)
+                if not is_nan(bull_mean) and fv < bull_mean:
                     bear_vals.insert(0, fv)
                 else:
                     bear_vals.insert(0, prior if (not is_nan(prior) and prior < 0.0) else fv)

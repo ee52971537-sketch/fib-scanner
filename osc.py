@@ -581,4 +581,9 @@ def compute_osc_status(bars):
         "flow_badge": f_badge,
         "ma_len": rsi["ma_len"],
         "bars": len(bars),
+        # debug: raw money-flow values for diagnosing big-money notes
+        "flow": round(latest["flow"], 2) if not is_nan(latest["flow"]) else None,
+        "flow_prev": round(latest["flow_prev"], 2) if not is_nan(latest["flow_prev"]) else None,
+        "bull_avg": round(latest["bull_avg"], 2) if not is_nan(latest["bull_avg"]) else None,
+        "bear_avg": round(latest["bear_avg"], 2) if not is_nan(latest["bear_avg"]) else None,
     }

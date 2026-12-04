@@ -526,16 +526,26 @@ def state_flow(flow, prev_flow, bull_avg, bear_avg):
     is present now, and the general direction — no numbers shown).
     Direction first (flow vs previous bar's flow); big money ONLY from
     the dark shade: beyond the average AND |flow| > 10 (indicator
-    lines 332-333 + fill outputs). Returns (text, color, is_badge)."""
+    lines 332-333 + fill outputs). Returns (text, color, is_badge).
+    Liu 2026-12-04 08:38: when direction and big money disagree (flow
+    falling but bull big money still present, or rising but bear big money
+    still present), keep the direction but note the big money is still
+    there, e.g. 资金流出（多头大资金还在）."""
     if is_nan(flow) or is_nan(prev_flow):
         return ("—", "#80868b", False)
+    bull_big = (not is_nan(bull_avg) and flow > bull_avg and flow > 10.0)
+    bear_big = (not is_nan(bear_avg) and flow < bear_avg and flow < -10.0)
     if flow > prev_flow:
-        if (not is_nan(bull_avg) and flow > bull_avg and flow > 10.0):
+        if bull_big:
             return ("大资金入场", "#188038", True)
+        if bear_big:
+            return ("资金流入（空头大资金还在）", "#188038", False)
         return ("资金流入", "#188038", False)
     if flow < prev_flow:
-        if (not is_nan(bear_avg) and flow < bear_avg and flow < -10.0):
+        if bear_big:
             return ("大资金离场", "#d93025", True)
+        if bull_big:
+            return ("资金流出（多头大资金还在）", "#d93025", False)
         return ("资金流出", "#d93025", False)
     return ("资金持平", "#80868b", False)
 

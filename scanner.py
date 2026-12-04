@@ -1781,12 +1781,23 @@ def run_cycle(base_dir, dry_run=False, log=True):
                             # last OSC_WINDOW bars of the Fib window (v4
                             # demo parity). A failure here only drops this
                             # cycle's row for this timeframe.
+                            # 2026-12-04: 1w osc row was missing on
+                            # non-OKX sources (e.g. Binance) because the
+                            # weekly cache is OKX-only. Binance native 1w
+                            # bars are UTC-aligned (Monday 00:00 UTC),
+                            # unlike OKX's (Beijing time), so non-OKX
+                            # sources use their native 1w bars directly.
+                            # OKX still requires the complete weekly cache.
                             try:
                                 _ot0 = time.time()
                                 if tf == "1w":
-                                    _bars = (weekly_weeks if
-                                             (weekly_complete and weekly_weeks)
-                                             else None)
+                                    if weekly_complete and weekly_weeks:
+                                        _bars = weekly_weeks
+                                    elif not adapter["id"].startswith("okx-"):
+                                        _full = native_cache.get(tf, bars)
+                                        _bars = _full[-OSC_WINDOW:]
+                                    else:
+                                        _bars = None
                                 else:
                                     # Use the FULL fetched bars, not the
                                     # Fib-sliced `bars`: 15m/1H are

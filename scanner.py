@@ -47,17 +47,21 @@ LOG_MAX_LINES = 1000
 SYNTH_SOURCE_FETCH = 900
 SYNTH_SOURCE_WINDOW = 360
 # Oscillator status (Liu 2026-12-03 17:14 approved the v4 demo): per
-# framework timeframe, computed from the same bars as the Fib (v4 demo
-# parity). Non-1w TFs use the last OSC_WINDOW bars — the warmup test
-# 2026-12-03 (/tmp/test_warmup.py) showed sig/flow/bull/bear are
-# identical at 300/600/1200 bars on every TF, while the RSI MA ma_len
-# mode flips on some TFs (BTC 30m 24->5, ETH 2h 6->5, BTC 2h 5->4->3)
-# moving rsi_ma by up to ~4.7 points — but the 超买/超卖/正常 state never
-# flipped in any tested case, and 300 bars reproduces the approved demo
-# exactly, so 300 stays. 1w is different: it needs UTC-aligned weeks with
-# FULL history (see weekly cache below); 150 weeks even flips the BTC 1w
-# RSI state (43.16 正常 vs 27.47 超卖 at full history).
-OSC_WINDOW = 300
+# framework timeframe. Non-1w TFs use the last OSC_WINDOW bars.
+# 2026-12-04: Liu found the dashboard's bull/bear averages disagree with
+# his chart (ETH 15m: dashboard bear_avg -17.26 vs chart -15.94, so the
+# dashboard missed a bear big-money note the chart shows). The averages
+# are history-dependent (the bull/bear lists accumulate over the whole
+# run), and 300 bars is not enough for them to converge to the chart's
+# full-history values — the chart is what Liu trades from, so the
+# dashboard must match it. OSC_WINDOW is now 1000 (the most one
+# Binance/OKX request returns); the Fib keeps its 300-bar window
+# (FIB_WINDOW) so frameworks/swing_ids do not change and no re-alerts.
+# 1w is different: it needs UTC-aligned weeks with FULL history (see
+# weekly cache below); 150 weeks even flips the BTC 1w RSI state
+# (43.16 正常 vs 27.47 超卖 at full history).
+OSC_WINDOW = 1000
+FIB_WINDOW = 300
 # Weekly-cache backfill: history-candles pages (100 bars each) fetched per
 # cycle while the cache is incomplete (~24 weeks per cycle at 40 pages).
 WEEKLY_BACKFILL_PAGES_PER_CYCLE = 40
@@ -1612,12 +1616,15 @@ def run_cycle(base_dir, dry_run=False, log=True):
                                     target_count=SYNTH_SOURCE_FETCH)
                             else:
                                 native_cache[tf] = adapter["fetch_bars"](
-                                    inst_id, native_bar, target_count=300)
+                                    inst_id, native_bar,
+                                    target_count=OSC_WINDOW)
                         if tf in SYNTH_SOURCE.values():
                             bars = native_cache[tf][-SYNTH_SOURCE_WINDOW:]
                         else:
                             bars = native_cache[tf]
-                    fib = compute_fib(bars, tf)
+                    # Fib keeps its 300-bar window (frameworks unchanged);
+                    # the osc below uses the full fetched history.
+                    fib = compute_fib(bars[-FIB_WINDOW:], tf)
                     tf_entry["bars"] = len(bars)
                     if fib["status"] == "ok":
                         touched = detect_touches(fib)

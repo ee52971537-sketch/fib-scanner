@@ -223,6 +223,17 @@ ADAPTERS = {
         "validate": lambda base: okx_instrument_exists(
             "SPOT", "%s-USDT" % base),
     },
+    "binance-swap": {
+        "id": "binance-swap",
+        "exchange": "Binance",
+        "instrument_type": "永续合约",
+        "display_name": "Binance 永续合约",
+        "inst_id_for": lambda base: "%sUSDT" % base,
+        "fetch_bars": lambda inst_id, bar, target_count=300: (
+            binance_fetch_bars(inst_id, bar, target_count)),
+        "validate": lambda base: binance_instrument_exists(
+            "%sUSDT" % base),
+    },
 }
 DEFAULT_SOURCE = "okx-swap"
 
@@ -310,6 +321,108 @@ def okx_fetch_bars(inst_id, bar, target_count=300):
         merged = {b["ts"]: b for b in new_bars + bars}
         bars = [merged[k] for k in sorted(merged)]
     return bars[-target_count:] if len(bars) > target_count else bars
+
+
+# ---------------------------------------------------------------- Binance fetch
+# USDT-margined perpetuals (fapi). Public, no key. Verified reachable from
+# serv00 2026-12-04 10:41 (Liu's curl returned 2 BTCUSDT 1h klines);
+# BLOCKED from this VM (HTTP 451), so the adapter is tested by parsing
+# that real sample, not by a live fetch here. Klines arrive ascending
+# (oldest first); rows are arrays:
+#   [open_time, open, high, low, close, volume, close_time, quote_vol,
+#    trades, taker_buy_base, taker_buy_quote, ignore]
+# Interval strings differ from OKX only in case: 1H->1h, 1D->1d, 1W->1w.
+# limit caps at 1500; the scanner needs at most 900, so one request
+# normally suffices; paginate backwards with endTime when more is needed.
+
+BINANCE_KLINES_URL = "https://fapi.binance.com/fapi/v1/klines"
+BINANCE_INTERVAL = {"1H": "1h", "2H": "2h", "4H": "4h", "1D": "1d", "1W": "1w"}
+
+
+def binance_interval(bar):
+    return BINANCE_INTERVAL.get(bar, bar)
+
+
+def binance_fetch_page(symbol, interval, limit=300, end_time=None):
+    """One Binance klines request. Returns a list of raw rows (ascending).
+    Raises RuntimeError on HTTP/API failure."""
+    url = ("%s?symbol=%s&interval=%s&limit=%d"
+           % (BINANCE_KLINES_URL, symbol, interval, limit))
+    if end_time is not None:
+        url += "&endTime=%d" % end_time
+    req = urllib.request.Request(url, headers={"User-Agent": "fib-scanner/1.0"})
+    last_err = None
+    for _ in range(2):  # one retry on transient failure
+        try:
+            with urllib.request.urlopen(req, timeout=HTTP_TIMEOUT_SECS) as resp:
+                payload = json.loads(resp.read().decode("utf-8"))
+            break
+        except (urllib.error.URLError, TimeoutError, OSError, ValueError) as e:
+            last_err = e
+            time.sleep(1)
+    else:
+        raise RuntimeError("Binance request failed for %s %s: %s"
+                           % (symbol, interval, last_err))
+    if isinstance(payload, dict):
+        # error shape: {"code": -1121, "msg": "Invalid symbol."}
+        raise RuntimeError("Binance error for %s %s: code=%s msg=%s"
+                           % (symbol, interval, payload.get("code"),
+                              payload.get("msg")))
+    return payload
+
+
+def binance_parse_rows(rows):
+    """Raw Binance klines rows -> ascending [{ts, open, high, low, close, vol}]."""
+    bars = []
+    for r in rows:
+        try:
+            bars.append({
+                "ts": int(r[0]),
+                "open": float(r[1]), "high": float(r[2]),
+                "low": float(r[3]), "close": float(r[4]),
+                "vol": float(r[5]),
+            })
+        except (ValueError, TypeError, IndexError):
+            continue
+    bars.sort(key=lambda b: b["ts"])
+    seen = {}
+    for b in bars:
+        seen[b["ts"]] = b
+    return [seen[k] for k in sorted(seen)]
+
+
+def binance_fetch_bars(inst_id, bar, target_count=300):
+    """Fetch `target_count` newest bars ascending (same shape as
+    okx_fetch_bars). `inst_id` is the Binance symbol (e.g. BTCUSDT);
+    `bar` is the scanner's OKX-style bar string, mapped to a Binance
+    interval. Paginates backwards with endTime when target_count > 1500."""
+    interval = binance_interval(bar)
+    rows = binance_fetch_page(inst_id, interval,
+                              limit=min(target_count, 1500))
+    bars = binance_parse_rows(rows)
+    while len(bars) < target_count and bars:
+        oldest_ts = bars[0]["ts"]
+        more = binance_fetch_page(inst_id, interval, limit=1500,
+                                  end_time=oldest_ts - 1)
+        if not more:
+            break
+        new_bars = binance_parse_rows(more)
+        if not new_bars or new_bars[-1]["ts"] >= oldest_ts:
+            break
+        merged = {b["ts"]: b for b in new_bars + bars}
+        bars = [merged[k] for k in sorted(merged)]
+    return bars[-target_count:] if len(bars) > target_count else bars
+
+
+def binance_instrument_exists(symbol):
+    """True if Binance lists the USDT-perpetual `symbol` (e.g. BTCUSDT).
+    Probes klines with limit=1; an unknown symbol returns an error dict."""
+    try:
+        rows = binance_fetch_page(symbol, "1h", limit=1)
+    except (RuntimeError, urllib.error.URLError, TimeoutError, OSError,
+            ValueError):
+        return False
+    return isinstance(rows, list) and len(rows) > 0
 
 
 # ---------------------------------------------------------------- UTC-week cache (oscillator 1w)
@@ -402,7 +515,9 @@ def refresh_weekly_cache(base_dir, adapter, symbol, inst_id, source_id,
                 # gap check: fresh data must reach back to (or overlap)
                 # the cached weeks; otherwise weeks are missing between
                 # the cache and the fresh window (scanner was down > 12d).
-                if weeks and new_weeks[0]["ts"] > weeks[-1]["ts"] + osc_mod.WEEK_MS:
+                # Gap-fill uses OKX history-candles, so OKX adapters only.
+                if (weeks and adapter["id"].startswith("okx-")
+                        and new_weeks[0]["ts"] > weeks[-1]["ts"] + osc_mod.WEEK_MS):
                     log("WARN weekly %s: gap between cache (last %s) and "
                         "fresh 1h (first week %s); filling with history "
                         "pages" % (symbol,

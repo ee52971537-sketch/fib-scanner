@@ -32,7 +32,13 @@ import osc as osc_mod
 # White line + moon bay snapshot (Radius Trend + Keltner basis, verified
 # replication in radius_keltner.py; v4 demo approved by Liu 2026-12-04).
 # Same pattern: the scanner passes bars in; the module never fetches.
-import radius_keltner as rk_mod
+# Defensive import: if radius_keltner.py is missing (e.g. an old
+# update.sh that does not fetch it yet), the scanner must keep running
+# — it just skips the snapshots instead of crashing on import.
+try:
+    import radius_keltner as rk_mod
+except ImportError:
+    rk_mod = None
 
 OKX_CANDLES_URL = "https://www.okx.com/api/v5/market/candles"
 OKX_HISTORY_CANDLES_URL = "https://www.okx.com/api/v5/market/history-candles"
@@ -1638,13 +1644,17 @@ def run_cycle(base_dir, dry_run=False, log=True):
                     # for EVERY timeframe, framework or not. Uses the same
                     # bars as the Fib — no extra network, no new dependency.
                     # A failure here only drops this TF's snapshot.
+                    # rk_mod is None when radius_keltner.py is missing
+                    # (old update.sh) — then snapshots are skipped, never
+                    # a crash.
                     try:
-                        _rk0 = time.time()
-                        _rk = rk_mod.compute_radius_keltner(bars)
-                        if _rk is not None:
-                            tf_entry["radius_keltner"] = _rk
-                            rk_count[0] += 1
-                        rk_time[0] += time.time() - _rk0
+                        if rk_mod is not None:
+                            _rk0 = time.time()
+                            _rk = rk_mod.compute_radius_keltner(bars)
+                            if _rk is not None:
+                                tf_entry["radius_keltner"] = _rk
+                                rk_count[0] += 1
+                            rk_time[0] += time.time() - _rk0
                     except Exception as e:
                         emit("WARN rk %s %s: %s" % (symbol, tf, e))
                     if fib["status"] == "ok":

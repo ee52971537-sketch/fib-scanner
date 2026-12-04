@@ -182,9 +182,10 @@ def normalize_symbol(raw, adapter=None):
 #   fetch_bars(inst_id, bar, target_count): ascending
 #       [{ts, open, high, low, close, vol}]
 #   validate(base): True if the instrument exists on this source (addcoin)
-# Only OKX adapters are built now. Binance is HTTP 451-blocked from this
-# VM (restricted location, verified 2026-12-03 15:01) and cannot be tested
-# here — add it later as another adapter, no Fib changes needed.
+# Binance is HTTP 451-blocked from this VM (restricted location, verified
+# 2026-12-03 15:01) — its adapters are tested by parsing real samples,
+# not by a live fetch here, and verified live on serv00. Yahoo/Sina are
+# reachable from this VM and are tested live.
 
 
 def okx_instrument_exists(inst_type, inst_id):
@@ -233,6 +234,38 @@ ADAPTERS = {
             binance_fetch_bars(inst_id, bar, target_count)),
         "validate": lambda base: binance_instrument_exists(
             "%sUSDT" % base),
+    },
+    "binance-spot": {
+        "id": "binance-spot",
+        "exchange": "Binance",
+        "instrument_type": "现货",
+        "display_name": "Binance 现货",
+        "inst_id_for": lambda base: "%sUSDT" % base,
+        "fetch_bars": lambda inst_id, bar, target_count=300: (
+            binance_fetch_bars(inst_id, bar, target_count,
+                               base_url=BINANCE_SPOT_KLINES_URL)),
+        "validate": lambda base: binance_instrument_exists(
+            "%sUSDT" % base, base_url=BINANCE_SPOT_KLINES_URL),
+    },
+    "us-stock": {
+        "id": "us-stock",
+        "exchange": "Yahoo",
+        "instrument_type": "美股",
+        "display_name": "美股",
+        "inst_id_for": lambda base: base,
+        "fetch_bars": lambda inst_id, bar, target_count=300: (
+            yahoo_fetch_bars(inst_id, bar, target_count)),
+        "validate": lambda base: yahoo_ticker_exists(base),
+    },
+    "cn-stock": {
+        "id": "cn-stock",
+        "exchange": "Sina",
+        "instrument_type": "A股",
+        "display_name": "A股",
+        "inst_id_for": lambda base: base,
+        "fetch_bars": lambda inst_id, bar, target_count=300: (
+            sina_fetch_bars(inst_id, bar, target_count)),
+        "validate": lambda base: sina_code_exists(base),
     },
 }
 DEFAULT_SOURCE = "okx-swap"
@@ -336,6 +369,7 @@ def okx_fetch_bars(inst_id, bar, target_count=300):
 # normally suffices; paginate backwards with endTime when more is needed.
 
 BINANCE_KLINES_URL = "https://fapi.binance.com/fapi/v1/klines"
+BINANCE_SPOT_KLINES_URL = "https://api.binance.com/api/v3/klines"
 BINANCE_INTERVAL = {"1H": "1h", "2H": "2h", "4H": "4h", "1D": "1d", "1W": "1w"}
 
 
@@ -343,11 +377,15 @@ def binance_interval(bar):
     return BINANCE_INTERVAL.get(bar, bar)
 
 
-def binance_fetch_page(symbol, interval, limit=300, end_time=None):
+def binance_fetch_page(symbol, interval, limit=300, end_time=None,
+                       base_url=None):
     """One Binance klines request. Returns a list of raw rows (ascending).
-    Raises RuntimeError on HTTP/API failure."""
+    Raises RuntimeError on HTTP/API failure. `base_url` selects the
+    market: default is the fapi perpetual endpoint; the spot adapter
+    passes BINANCE_SPOT_KLINES_URL. Spot klines share the fapi row
+    format, so binance_parse_rows serves both."""
     url = ("%s?symbol=%s&interval=%s&limit=%d"
-           % (BINANCE_KLINES_URL, symbol, interval, limit))
+           % (base_url or BINANCE_KLINES_URL, symbol, interval, limit))
     if end_time is not None:
         url += "&endTime=%d" % end_time
     req = urllib.request.Request(url, headers={"User-Agent": "fib-scanner/1.0"})
@@ -391,19 +429,22 @@ def binance_parse_rows(rows):
     return [seen[k] for k in sorted(seen)]
 
 
-def binance_fetch_bars(inst_id, bar, target_count=300):
+def binance_fetch_bars(inst_id, bar, target_count=300, base_url=None):
     """Fetch `target_count` newest bars ascending (same shape as
     okx_fetch_bars). `inst_id` is the Binance symbol (e.g. BTCUSDT);
     `bar` is the scanner's OKX-style bar string, mapped to a Binance
-    interval. Paginates backwards with endTime when target_count > 1500."""
+    interval. Paginates backwards with endTime when target_count > 1500.
+    `base_url` selects perpetual (default) vs spot."""
     interval = binance_interval(bar)
     rows = binance_fetch_page(inst_id, interval,
-                              limit=min(target_count, 1500))
+                              limit=min(target_count, 1500),
+                              base_url=base_url)
     bars = binance_parse_rows(rows)
     while len(bars) < target_count and bars:
         oldest_ts = bars[0]["ts"]
         more = binance_fetch_page(inst_id, interval, limit=1500,
-                                  end_time=oldest_ts - 1)
+                                  end_time=oldest_ts - 1,
+                                  base_url=base_url)
         if not more:
             break
         new_bars = binance_parse_rows(more)
@@ -414,11 +455,304 @@ def binance_fetch_bars(inst_id, bar, target_count=300):
     return bars[-target_count:] if len(bars) > target_count else bars
 
 
-def binance_instrument_exists(symbol):
-    """True if Binance lists the USDT-perpetual `symbol` (e.g. BTCUSDT).
-    Probes klines with limit=1; an unknown symbol returns an error dict."""
+def binance_instrument_exists(symbol, base_url=None):
+    """True if Binance lists the USDT `symbol` (e.g. BTCUSDT) on the
+    given market (perpetual by default, spot when base_url is the spot
+    endpoint). Probes klines with limit=1; an unknown symbol returns
+    an error dict."""
     try:
-        rows = binance_fetch_page(symbol, "1h", limit=1)
+        rows = binance_fetch_page(symbol, "1h", limit=1, base_url=base_url)
+    except (RuntimeError, urllib.error.URLError, TimeoutError, OSError,
+            ValueError):
+        return False
+    return isinstance(rows, list) and len(rows) > 0
+
+
+# ---------------------------------------------------------------- Yahoo fetch (US stocks)
+# Yahoo Finance chart API v8, public, no key — but it needs a browser
+# User-Agent or it may 401/429. Verified reachable from this VM
+# 2026-12-04. Response: chart.result[0] with timestamp[] (seconds) and
+# indicators.quote[0] {open, high, low, close, volume} arrays (same
+# length, may contain nulls — null bars are skipped). Ticker is the
+# symbol itself (AAPL, TSLA, NVDA, BRK.B).
+# RANGE GOTCHA (verified 2026-12-04): range=max forces Yahoo to
+# downsample everything to quarterly bars (dataGranularity=3mo) no
+# matter the interval — 1d/1wk/1mo all returned the same 170 quarterly
+# bars. Bounded ranges keep the native granularity:
+#   5m/15m/30m -> 1mo (15m gives 536 bars; 2mo is HTTP 422)
+#   60m       -> 1y   (~1640 bars: covers the 900-bar 1h synthesis
+#                       source and the 1200 60m bars a 4h fetch needs)
+#   1d        -> 2y   (501 bars)
+#   1wk       -> 10y  (523 bars)
+#   1mo       -> 30y  (361 bars)
+# Yahoo has no native 2h/4h: those aggregate 60m bars here (same
+# aggregate_bars the scanner uses for its own 45m/3h synthesis).
+# 45m/3h never reach this adapter — the scanner synthesizes them from
+# 15m/1h itself. The 1w oscillator row is omitted for stocks (same as
+# Binance): the weekly cache never becomes complete for non-OKX
+# adapters, so run_cycle passes _bars=None for 1w.
+
+YAHOO_CHART_URL = "https://query1.finance.yahoo.com/v8/finance/chart/%s"
+YAHOO_UA = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                          "AppleWebKit/537.36 (KHTML, like Gecko) "
+                          "Chrome/120.0 Safari/537.36"}
+# scanner bar -> (Yahoo interval, Yahoo range)
+YAHOO_INTERVAL = {"5m": ("5m", "1mo"), "15m": ("15m", "1mo"),
+                  "30m": ("30m", "1mo"), "1H": ("60m", "1y"),
+                  "2H": ("60m", "1y"), "4H": ("60m", "1y"),
+                  "1D": ("1d", "2y"), "1W": ("1wk", "10y"),
+                  "1M": ("1mo", "30y")}
+
+
+def yahoo_fetch_result(ticker, interval, range_):
+    """One Yahoo chart request. Returns chart.result[0] (dict).
+    Raises RuntimeError on HTTP/API failure or empty result."""
+    url = "%s?interval=%s&range=%s" % (YAHOO_CHART_URL % ticker,
+                                       interval, range_)
+    req = urllib.request.Request(url, headers=YAHOO_UA)
+    last_err = None
+    for _ in range(2):  # one retry on transient failure
+        try:
+            with urllib.request.urlopen(req, timeout=HTTP_TIMEOUT_SECS) as resp:
+                payload = json.loads(resp.read().decode("utf-8"))
+            break
+        except (urllib.error.URLError, TimeoutError, OSError, ValueError) as e:
+            last_err = e
+            time.sleep(1)
+    else:
+        raise RuntimeError("Yahoo request failed for %s %s: %s"
+                           % (ticker, interval, last_err))
+    chart = payload.get("chart") or {}
+    if chart.get("error") is not None:
+        raise RuntimeError("Yahoo error for %s %s: %s"
+                           % (ticker, interval, chart.get("error")))
+    result = chart.get("result") or []
+    if not result:
+        raise RuntimeError("Yahoo empty result for %s %s" % (ticker, interval))
+    return result[0]
+
+
+def yahoo_parse_result(res):
+    """Yahoo chart result -> ascending [{ts, open, high, low, close, vol}].
+    Timestamps are seconds -> ms. Bars with any null OHLC are skipped."""
+    ts_list = res.get("timestamp") or []
+    quotes = ((res.get("indicators") or {}).get("quote") or [{}])
+    quote = quotes[0] if quotes else {}
+    opens = quote.get("open") or []
+    highs = quote.get("high") or []
+    lows = quote.get("low") or []
+    closes = quote.get("close") or []
+    vols = quote.get("volume") or []
+    bars = []
+    for i, t in enumerate(ts_list):
+        try:
+            o, h, l, c = opens[i], highs[i], lows[i], closes[i]
+            if o is None or h is None or l is None or c is None:
+                continue
+            v = vols[i] if i < len(vols) and vols[i] is not None else 0.0
+            bars.append({"ts": int(t) * 1000,
+                         "open": float(o), "high": float(h),
+                         "low": float(l), "close": float(c),
+                         "vol": float(v)})
+        except (IndexError, TypeError, ValueError):
+            continue
+    bars.sort(key=lambda b: b["ts"])
+    seen = {}
+    for b in bars:
+        seen[b["ts"]] = b
+    return [seen[k] for k in sorted(seen)]
+
+
+def yahoo_fetch_bars(inst_id, bar, target_count=300):
+    """Fetch `target_count` newest bars ascending (same shape as
+    okx_fetch_bars). `inst_id` is the Yahoo ticker (e.g. AAPL).
+    `bar` is the scanner's OKX-style bar string. 2H/4H aggregate 60m
+    bars here; 45m/3h are synthesized by the scanner itself."""
+    ticker = inst_id.strip().upper()
+    interval, range_ = YAHOO_INTERVAL.get(bar, (None, None))
+    if interval is None:
+        raise RuntimeError("Yahoo: unsupported bar %s" % bar)
+    if bar == "2H":
+        src = yahoo_parse_result(yahoo_fetch_result(ticker, "60m", "1y"))
+        src = src[-(2 * target_count):]
+        bars = aggregate_bars(src, 2 * 60 * 60 * 1000)
+        return bars[-target_count:] if len(bars) > target_count else bars
+    if bar == "4H":
+        src = yahoo_parse_result(yahoo_fetch_result(ticker, "60m", "1y"))
+        src = src[-(4 * target_count):]
+        bars = aggregate_bars(src, 4 * 60 * 60 * 1000)
+        return bars[-target_count:] if len(bars) > target_count else bars
+    res = yahoo_fetch_result(ticker, interval, range_)
+    bars = yahoo_parse_result(res)
+    if bar == "1M":
+        # Monthly swing flips are slow (50-month lookback): a 300-month
+        # window can miss both flips for a secular uptrend (AAPL 1M is
+        # warming_up on the last 300 months but ok on the full 361 from
+        # range=30y). Monthly history is bounded (~361 bars), so return
+        # all of it instead of slicing to target_count.
+        return bars
+    return bars[-target_count:] if len(bars) > target_count else bars
+
+
+def yahoo_ticker_exists(ticker):
+    """True if Yahoo lists `ticker` (small 1d probe). An unknown ticker
+    returns HTTP 404 / an empty result."""
+    try:
+        res = yahoo_fetch_result(ticker.strip().upper(), "1d", "5d")
+    except (RuntimeError, urllib.error.URLError, TimeoutError, OSError,
+            ValueError):
+        return False
+    return bool(res.get("timestamp"))
+
+
+# ---------------------------------------------------------------- Sina fetch (A-shares)
+# Sina K-line API, public, no key. Verified reachable from this VM
+# 2026-12-04. CODE is sh600000 (Shanghai) or sz000001 (Shenzhen);
+# lowercase it before the request (the scanner uppercases symbols).
+# Response is a JSON array of {day, open, high, low, close, volume};
+# day is "2026-12-04 11:30:00" (intraday, bar-end time) or "2026-12-04"
+# (daily, midnight). An unknown code returns JSON null, not an error.
+# scale: 5/15/30/60 minutes, 240 = daily. datalen caps tested live:
+# 60m accepts 1200, 5m/15m accept 900, daily accepts 8000 (returns the
+# full history, 6441 rows for sh600000 back to 1999-11-10).
+# Sina has no native 2h/4h/1w/1M: 2h/4h aggregate 60m bars here;
+# 1w/1M aggregate daily bars into calendar weeks (Monday) / months.
+# 45m/3h never reach this adapter — the scanner synthesizes them from
+# 15m/1h itself. The 1w oscillator row is omitted for stocks (same as
+# Binance): the weekly cache never becomes complete for non-OKX
+# adapters, so run_cycle passes _bars=None for 1w.
+
+SINA_KLINE_URL = ("http://money.finance.sina.com.cn/quotes_service/api/"
+                  "json_v2.php/CN_MarketData.getKLineData")
+# scanner bar -> Sina scale (minutes); 2H/4H/1W/1M are aggregated below
+SINA_SCALE = {"5m": 5, "15m": 15, "30m": 30, "1H": 60, "1D": 240}
+
+
+def sina_fetch_page(code, scale, datalen):
+    """One Sina K-line request. Returns the JSON array (possibly empty).
+    Raises RuntimeError on HTTP failure. An unknown code returns null,
+    which json.loads gives as None -> returned as [] here."""
+    url = "%s?symbol=%s&scale=%d&ma=no&datalen=%d" % (
+        SINA_KLINE_URL, code.lower(), scale, datalen)
+    req = urllib.request.Request(url, headers={"User-Agent": "fib-scanner/1.0"})
+    last_err = None
+    for _ in range(2):  # one retry on transient failure
+        try:
+            with urllib.request.urlopen(req, timeout=HTTP_TIMEOUT_SECS) as resp:
+                payload = json.loads(resp.read().decode("utf-8"))
+            break
+        except (urllib.error.URLError, TimeoutError, OSError, ValueError) as e:
+            last_err = e
+            time.sleep(1)
+    else:
+        raise RuntimeError("Sina request failed for %s scale=%s: %s"
+                           % (code, scale, last_err))
+    if payload is None:
+        return []
+    if not isinstance(payload, list):
+        raise RuntimeError("Sina unexpected response for %s scale=%s: %r"
+                           % (code, scale, payload)[:200])
+    return payload
+
+
+def sina_parse_rows(rows):
+    """Sina K-line rows -> ascending [{ts, open, high, low, close, vol}].
+    Day strings are parsed as CST (Asia/Shanghai)."""
+    bars = []
+    for r in rows:
+        try:
+            day = r.get("day") or ""
+            if " " in day:
+                dt = datetime.strptime(day, "%Y-%m-%d %H:%M:%S")
+            else:
+                dt = datetime.strptime(day, "%Y-%m-%d")
+            dt = dt.replace(tzinfo=CST)
+            bars.append({
+                "ts": int(dt.timestamp() * 1000),
+                "open": float(r["open"]), "high": float(r["high"]),
+                "low": float(r["low"]), "close": float(r["close"]),
+                "vol": float(r.get("volume") or 0),
+            })
+        except (ValueError, TypeError, KeyError, AttributeError):
+            continue
+    bars.sort(key=lambda b: b["ts"])
+    seen = {}
+    for b in bars:
+        seen[b["ts"]] = b
+    return [seen[k] for k in sorted(seen)]
+
+
+def aggregate_calendar_days(daily_bars, kind):
+    """Aggregate ascending daily bars into calendar weeks ("week", ISO
+    Monday) or months ("month"). open=first day, high=max, low=min,
+    close=last day, vol=sum, ts=first day's ts. Only full trading days
+    exist, so every group is a real bar."""
+    groups = {}
+    order = []
+    for b in daily_bars:
+        dt = datetime.fromtimestamp(b["ts"] / 1000.0, tz=CST)
+        if kind == "week":
+            iso = dt.isocalendar()
+            key = (iso[0], iso[1])
+        else:
+            key = (dt.year, dt.month)
+        if key not in groups:
+            groups[key] = []
+            order.append(key)
+        groups[key].append(b)
+    out = []
+    for key in order:
+        g = groups[key]
+        out.append({
+            "ts": g[0]["ts"],
+            "open": g[0]["open"],
+            "high": max(x["high"] for x in g),
+            "low": min(x["low"] for x in g),
+            "close": g[-1]["close"],
+            "vol": sum(x["vol"] for x in g),
+        })
+    return out
+
+
+def sina_fetch_bars(inst_id, bar, target_count=300):
+    """Fetch `target_count` newest bars ascending (same shape as
+    okx_fetch_bars). `inst_id` is the Sina code (e.g. sh600000, case
+    insensitive). `bar` is the scanner's OKX-style bar string. 2H/4H
+    aggregate 60m bars; 1W/1M aggregate daily bars; 45m/3h are
+    synthesized by the scanner itself."""
+    code = inst_id.strip().lower()
+    if bar == "1W":
+        daily = sina_parse_rows(sina_fetch_page(code, 240, 2000))
+        bars = aggregate_calendar_days(daily, "week")
+        return bars[-target_count:] if len(bars) > target_count else bars
+    if bar == "1M":
+        daily = sina_parse_rows(sina_fetch_page(code, 240, 8000))
+        bars = aggregate_calendar_days(daily, "month")
+        # Same as Yahoo 1M: monthly flips are slow (50-month lookback),
+        # so return all available months (~313 for the oldest A-shares)
+        # instead of slicing to target_count.
+        return bars
+    if bar == "2H":
+        src = sina_parse_rows(sina_fetch_page(code, 60, 2 * target_count))
+        bars = aggregate_bars(src, 2 * 60 * 60 * 1000)
+        return bars[-target_count:] if len(bars) > target_count else bars
+    if bar == "4H":
+        src = sina_parse_rows(sina_fetch_page(code, 60, 4 * target_count))
+        bars = aggregate_bars(src, 4 * 60 * 60 * 1000)
+        return bars[-target_count:] if len(bars) > target_count else bars
+    scale = SINA_SCALE.get(bar)
+    if scale is None:
+        raise RuntimeError("Sina: unsupported bar %s" % bar)
+    rows = sina_fetch_page(code, scale, target_count)
+    bars = sina_parse_rows(rows)
+    return bars[-target_count:] if len(bars) > target_count else bars
+
+
+def sina_code_exists(code):
+    """True if Sina lists `code` (small daily probe). An unknown code
+    returns JSON null -> empty list."""
+    try:
+        rows = sina_fetch_page(code.strip().lower(), 240, 5)
     except (RuntimeError, urllib.error.URLError, TimeoutError, OSError,
             ValueError):
         return False

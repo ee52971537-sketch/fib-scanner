@@ -1934,6 +1934,51 @@ def run_cycle(base_dir, dry_run=False, log=True):
                                     "last_updated": generated_at,
                                 }
                         tf_entry["swing"] = swing_rec
+                        # ---- 白线/月湾快照：框架起点蓝点 + 蓝→红时长
+                        # (Liu 2026-12-05) ----
+                        # Blue dot = framework start (first touch of the
+                        # deepest level = rectangle left edge = path[0]);
+                        # red dot = current price (last bar). fw_start_idx
+                        # is the framework-start bar's index inside the
+                        # radius_keltner 120-bar window; fw_age_h is the
+                        # hours from framework start to the last bar.
+                        # Uses recon's deepest_touch_time (the FIRST
+                        # touch), NOT swing_rec's — swing_rec's is "now"
+                        # when the price is currently touching the level.
+                        # The start bar is the first bar with ts >= the
+                        # framework-start ts (same rule as path[0]), so
+                        # the two charts' blue dots always agree. Only
+                        # when a framework exists and the start falls
+                        # inside the window; otherwise null.
+                        if (tf_entry.get("radius_keltner") is not None
+                                and swing_rec is not None
+                                and recon is not None):
+                            try:
+                                _fw_ts = None
+                                _tt = recon.get("deepest_touch_time")
+                                if _tt:
+                                    _fw_ts = int(datetime.fromisoformat(
+                                        _tt).timestamp() * 1000)
+                                _rk = tf_entry["radius_keltner"]
+                                if _fw_ts is not None and bars:
+                                    _win0 = max(0, len(bars) - 120)
+                                    _bi = None
+                                    for _i in range(_win0, len(bars)):
+                                        if bars[_i]["ts"] >= _fw_ts:
+                                            _bi = _i
+                                            break
+                                    _rk["fw_start_idx"] = (
+                                        _bi - _win0
+                                        if _bi is not None else None)
+                                    _rk["fw_age_h"] = round(
+                                        (bars[-1]["ts"] - _fw_ts)
+                                        / 3600000.0, 1)
+                                else:
+                                    _rk["fw_start_idx"] = None
+                                    _rk["fw_age_h"] = None
+                            except Exception as e:
+                                emit("WARN fw %s %s: %s"
+                                     % (symbol, tf, e))
                     else:
                         tf_entry["status"] = "warming_up"
                         tf_entry["reason"] = fib.get("reason")

@@ -29,6 +29,17 @@ h1 { font-size: 18px; margin: 0; }
 .meta { font-size: 12px; color: var(--muted); margin-top: 8px; max-width: 1100px; margin-left: auto; margin-right: auto; }
 .meta span { margin-right: 12px; }
 .meta .err { color: var(--red); }
+.settings { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; max-width: 1100px; margin: 10px auto 0; font-size: 13px; }
+.src-btn { min-height: 32px; padding: 4px 12px; border-radius: 6px; border: 1px solid var(--border); background: var(--surface); color: var(--text); cursor: pointer; }
+.src-btn.active { border-color: var(--accent); background: var(--accent); color: var(--accent-text); }
+.src-btn:disabled { opacity: .5; cursor: default; }
+.coin-add { display: flex; gap: 6px; align-items: center; margin-left: auto; }
+.coin-add input { width: 90px; min-height: 32px; padding: 4px 8px; border-radius: 6px; border: 1px solid var(--border); background: var(--surface); color: var(--text); font-size: 13px; text-transform: uppercase; }
+.coin-add button { min-height: 32px; padding: 4px 12px; border-radius: 6px; border: 1px solid var(--accent); background: var(--accent); color: var(--accent-text); cursor: pointer; }
+.coin-add button:disabled { opacity: .5; cursor: default; }
+.settings-msg { font-size: 12px; color: var(--muted); max-width: 1100px; margin: 6px auto 0; }
+.settings-msg.err { color: var(--red); }
+.coin-del { margin-left: 8px; font-size: 12px; min-height: 26px; padding: 2px 8px; border-radius: 6px; border: 1px solid var(--border); background: var(--surface); color: var(--muted); cursor: pointer; }
 main { padding: 12px 16px 32px; max-width: 1100px; margin: 0 auto; }
 .coin { background: var(--surface); border: 1px solid var(--border); border-radius: 10px; padding: 12px; margin-bottom: 16px; }
 .coin-head { display: flex; flex-wrap: wrap; gap: 8px; align-items: baseline; margin-bottom: 10px; }
@@ -62,6 +73,14 @@ footer { max-width: 1100px; margin: 0 auto; padding: 0 16px 24px; font-size: 12p
     <button id="btn-refresh" type="button">刷新</button>
   </div>
   <div class="meta"><span id="last-updated">正在加载…</span><span id="source-line"></span><span id="status-line"></span></div>
+  <div class="settings">
+    <span>数据源</span>
+    <button class="src-btn" type="button" data-source="okx-swap">OKX 永续</button>
+    <button class="src-btn" type="button" data-source="okx-spot">OKX 现货</button>
+    <button class="src-btn" type="button" data-source="binance-swap">Binance 永续</button>
+    <span class="coin-add"><input id="coin-input" type="text" placeholder="加币 如 SOL" maxlength="12" autocomplete="off"><button id="btn-addcoin" type="button">添加</button></span>
+  </div>
+  <div class="settings-msg" id="settings-msg"></div>
 </header>
 <main id="board"><div class="coin-err">正在读取快照…</div></main>
 <footer>1d 数据与图上可能有出入，以图上为准。框架只看 78.6% / 61.8% / 50% 三档，盈利空间写死：最大到 23.6%，最小到第一反弹目标。</footer>
@@ -193,7 +212,8 @@ function coinSectionHtml(symEntry) {
   var head = '<div class="coin-head"><span class="coin-sym">' + esc(symEntry.symbol) + "</span>" +
     '<span class="coin-inst">' + esc(symEntry.instId) + " · " + esc(symEntry.exchange) + " · " +
     esc(symEntry.instrument_type) + "</span>" +
-    '<span class="coin-price">' + fmtPrice(symEntry.price) + "</span></div>";
+    '<span class="coin-price">' + fmtPrice(symEntry.price) + "</span>" +
+    '<button class="coin-del" type="button" data-coin="' + esc(symEntry.symbol) + '">删除</button></div>';
   if (symEntry.status && symEntry.status !== "ok") {
     return '<section class="coin">' + head + '<div class="coin-err">该币种数据异常，下轮扫描后恢复。</div></section>';
   }
@@ -216,6 +236,11 @@ function renderSnapshot(snap) {
   var src = document.getElementById("source-line");
   var ds = snap.datasource || {};
   src.textContent = ds.display_name ? "数据源 " + ds.display_name : "";
+  var cur = ds.source || "";
+  Array.prototype.forEach.call(document.querySelectorAll(".src-btn"), function (b) {
+    if (b.getAttribute("data-source") === cur) b.classList.add("active");
+    else b.classList.remove("active");
+  });
   var status = document.getElementById("status-line");
   var sc = snap.scanner || {};
   var parts = [];
@@ -321,6 +346,71 @@ function refreshLive() {
       })();
     });
 }
+
+// Page settings: source switch and coin add/remove.
+// settings.php only queues a request in /tmp; the 1-min cron checker
+// (check_settings.sh) validates and applies it, then queues a refresh
+// scan, so the snapshot (and this page) reflects the change in ~2 min.
+function settingsMsg(text, isErr) {
+  var el = document.getElementById("settings-msg");
+  el.textContent = text || "";
+  el.className = "settings-msg" + (isErr ? " err" : "");
+}
+function callSettings(params, doneMsg) {
+  settingsMsg("已提交，约 1 分钟后生效…", false);
+  var q = Object.keys(params).map(function (k) {
+    return encodeURIComponent(k) + "=" + encodeURIComponent(params[k]);
+  }).join("&");
+  fetch("settings.php?" + q, { cache: "no-store" })
+    .then(function (r) { if (!r.ok) throw new Error("HTTP " + r.status); return r.json(); })
+    .then(function (res) {
+      if (!res || res.status !== "queued") {
+        settingsMsg("提交失败（" + (res && res.error ? res.error : "settings.php 不可用") + "）。", true);
+        return;
+      }
+      settingsMsg(doneMsg + "约 1 分钟后生效，页面会自动刷新。", false);
+      // Poll until the snapshot reflects the change (new generated_at).
+      var tries = 0;
+      (function poll() {
+        tries++;
+        loadSnapshot();
+        if (tries < 24) setTimeout(poll, 5000);
+      })();
+    })
+    .catch(function () {
+      settingsMsg("提交失败（settings.php 不可用）。", true);
+    });
+}
+function setSource(source) {
+  callSettings({ action: "setsource", source: source }, "数据源已切换。");
+}
+function addCoin() {
+  var input = document.getElementById("coin-input");
+  var coin = (input.value || "").trim().toUpperCase();
+  if (!/^[A-Z0-9]{2,12}$/.test(coin)) {
+    settingsMsg("币种不对：输入币种代码，如 SOL。", true);
+    return;
+  }
+  input.value = "";
+  callSettings({ action: "addcoin", coin: coin }, "已提交添加 " + coin + "。如果 1 分钟后没出现，说明该币种在当前数据源上不存在。");
+}
+function removeCoin(coin) {
+  if (!window.confirm("确定删除 " + coin + " 吗？")) return;
+  callSettings({ action: "removecoin", coin: coin }, "已提交删除 " + coin + "。");
+}
+Array.prototype.forEach.call(document.querySelectorAll(".src-btn"), function (b) {
+  b.addEventListener("click", function () { setSource(b.getAttribute("data-source")); });
+});
+document.getElementById("btn-addcoin").addEventListener("click", addCoin);
+document.getElementById("coin-input").addEventListener("keydown", function (e) {
+  if (e.key === "Enter") addCoin();
+});
+document.getElementById("board").addEventListener("click", function (e) {
+  var t = e.target;
+  if (t && t.classList && t.classList.contains("coin-del")) {
+    removeCoin(t.getAttribute("data-coin"));
+  }
+});
 
 document.getElementById("btn-refresh").addEventListener("click", refreshLive);
 loadSnapshot();

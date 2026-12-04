@@ -326,7 +326,13 @@ def compute_oscillator(bars):
             if fv > 0.0:
                 if len(bear_vals) > 1:
                     bear_vals.pop()
-                if len(bull_vals) > 36:
+                # List cap is moneyFlowLength+1 = 36 (mf_l 35): pop when
+                # size > 35, so max size after insert is 36. An earlier
+                # port used > 36 (max 37), one element too many — the
+                # extra oldest value shifted bull_avg/bear_avg away from
+                # the chart's (30m: bull 7.81 vs chart 6.13). Fixed
+                # 2026-12-04; same fix on both lists.
+                if len(bull_vals) > 35:
                     bull_vals.pop()
                 prior = flow_hist[-36] if len(flow_hist) > 35 else NAN
                 bull_mean = _mean(bull_vals)
@@ -337,7 +343,7 @@ def compute_oscillator(bars):
             elif fv < 0.0:
                 if len(bull_vals) > 1:
                     bull_vals.pop()
-                if len(bear_vals) > 36:
+                if len(bear_vals) > 35:
                     bear_vals.pop()
                 prior = flow_hist[-36] if len(flow_hist) > 35 else NAN
                 # NOTE (2026-12-04): the bear-list insertion compares

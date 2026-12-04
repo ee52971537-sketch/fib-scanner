@@ -10,6 +10,18 @@ BASE="https://raw.githubusercontent.com/ee52971537-sketch/fib-scanner/main"
 SCANNER_DIR="$HOME/fib-scanner"
 WEB_DIR="$HOME/domains/walterh.serv00.net/public_html"
 
+# Self-update: if the update.sh on GitHub is newer, replace this copy and re-run,
+# so future file additions reach serv00 without a manual re-install.
+SELF_TMP="$(mktemp)"
+if curl -fsSL "$BASE/update.sh" -o "$SELF_TMP" && [ -s "$SELF_TMP" ]; then
+  if ! cmp -s "$SELF_TMP" "$0"; then
+    cp "$SELF_TMP" "$0"
+    rm -f "$SELF_TMP"
+    exec bash "$0" "$@"
+  fi
+fi
+rm -f "$SELF_TMP"
+
 curl -fsSL "$BASE/scanner.py" -o "$SCANNER_DIR/scanner.py"
 curl -fsSL "$BASE/osc.py" -o "$SCANNER_DIR/osc.py"
 curl -fsSL "$BASE/notify.py" -o "$SCANNER_DIR/notify.py"

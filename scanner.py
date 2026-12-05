@@ -1144,7 +1144,7 @@ def compute_fib(bars, tf):
             if live_bottom is None or bars[k]["low"] < live_bottom:
                 live_bottom = bars[k]["low"]
                 live_bottom_idx = k
-    elif state == 1 and bottom_run is not None and bottom_run_idx >= 0:
+    elif state == 1 and bottom_run is not None and bottom_run_idx >= 0 and top_run is not None and top_run_idx >= 0:
         # NOTE (2026-12-05, fix to the first live-range draft): the live
         # top here must be top_run (the swing high), NOT the highest high
         # since the bottom. The highest high since the bottom is only a

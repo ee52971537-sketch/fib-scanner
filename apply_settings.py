@@ -12,6 +12,9 @@ Actions:
                             watchlist.json (no duplicates).
   removecoin {coin: BTC}  -> remove from the CURRENT source's list only
                             (keep at least 1 symbol on that source).
+  setmodes   {live: 0/1, confirmed: 0/1} -> modes.json (Liu 2026-12-05
+                            pause feature): a paused mode is not computed
+                            by the scanner; both paused = no frameworks.
 
 watchlist.json is per-source (Liu 2026-12-04): {"sources":
 {source_id: [symbols...]}} — each source only ever shows its own symbols.
@@ -141,6 +144,17 @@ def main():
                                      "updated_at": scanner.now_iso()})
             log("removecoin %s (source %s)" % (coin, source_id))
             changed = True
+    elif action == "setmodes":
+        live = req.get("live")
+        conf = req.get("confirmed")
+        if live not in (0, 1) or conf not in (0, 1):
+            log("setmodes rejected: bad values %r/%r" % (live, conf))
+            return 0
+        save_json_file(os.path.join(BASE_DIR, "modes.json"),
+                       {"live": bool(live), "confirmed": bool(conf),
+                        "updated_at": scanner.now_iso()})
+        log("setmodes -> live=%s confirmed=%s" % (bool(live), bool(conf)))
+        changed = True
     else:
         log("unknown action %r" % (action,))
         return 0

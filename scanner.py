@@ -1199,24 +1199,106 @@ def compute_fib(bars, tf):
     if top_run is None or bottom_run is None:
         result["reason"] = "top/bottom run not set"
         return result
-    # two anchors: start = earliest-in-time history point, end = diagonal opposite
-    # (computed on the EFFECTIVE (live) range so the framework is the
-    # live-range framework; top/bottom above stay confirmed for reference)
-    if eff_top_idx <= eff_bottom_idx:
-        start_price, end_price = eff_top, eff_bottom
+    # ---- Choose the range for levels / framework (fallback logic) ----
+    # 2026-12-05 fix (1w regression): the live range must NOT replace a
+    # confirmed range that ALREADY has a framework. The live range is
+    # only a fallback for when the confirmed range has NO framework yet
+    # (price touched a level of the new, unconfirmed range — BTC 5m
+    # 13:20). So: compute levels for BOTH ranges, check which one has a
+    # framework touch (78.6%/61.8%/50% within tolerance, after its end
+    # anchor); prefer the confirmed range if it has one, else the live
+    # range if it has one, else the confirmed range (default). The chosen
+    # range supplies top/bottom/start/end/levels/end_anchor consistently.
+    def _levels_for(r_top, r_bottom, r_top_idx, r_bottom_idx):
+        if r_top_idx <= r_bottom_idx:
+            s_price, e_price = r_top, r_bottom
+        else:
+            s_price, e_price = r_bottom, r_top
+        sp = e_price - s_price
+        lvls = []
+        for _name in LEVEL_NAMES:
+            lvls.append({"name": _name,
+                         "price": s_price + sp * LEVEL_FACTORS[_name]})
+        _sorted = sorted(lv["price"] for lv in lvls)
+        for lv in lvls:
+            _p = lv["price"]
+            _nb = [q for q in _sorted if q != _p]
+            lv["tol"] = (min(abs(_p - q) for q in _nb) / 2.0
+                         if _nb else 0.0)
+        _anchor = None
+        if r_top_idx >= 0 and r_bottom_idx >= 0:
+            _anchor = max(bars[r_top_idx]["ts"], bars[r_bottom_idx]["ts"])
+        return s_price, e_price, lvls, _anchor
+
+    def _deepest_touch_info(lvls, anchor_ts):
+        # (deepest_name, first_touch_ts) for 78.6%/61.8%/50% after anchor,
+        # deepest-first; (None, None) if none touched. Mirrors the
+        # deepest-first selection in swing_state_from_bars.
+        if anchor_ts is None:
+            return None, None
+        _by = {lv["name"]: lv for lv in lvls}
+        for _name in ("78.6%", "61.8%", "50%"):
+            _lv = _by.get(_name)
+            if _lv is None:
+                continue
+            _lo, _hi = _lv["price"] - _lv["tol"], _lv["price"] + _lv["tol"]
+            for b in bars:
+                if b["ts"] <= anchor_ts:
+                    continue
+                if b["low"] <= _hi and b["high"] >= _lo:
+                    return _name, b["ts"]
+        return None, None
+
+    conf_anchor_ts = None
+    if top_run_idx >= 0 and bottom_run_idx >= 0:
+        conf_anchor_ts = max(bars[top_run_idx]["ts"],
+                             bars[bottom_run_idx]["ts"])
+    conf_start, conf_end, conf_levels, _ = _levels_for(
+        top_run, bottom_run, top_run_idx, bottom_run_idx)
+    live_start, live_end, live_levels, live_anchor_ts = _levels_for(
+        eff_top, eff_bottom, eff_top_idx, eff_bottom_idx)
+    # Choose by depth first, then by touch recency: the live range wins
+    # only if its framework is DEEPER than the confirmed one (BTC 5m
+    # 13:25: live 78.6% beats confirmed 61.8%), or if the confirmed one
+    # has none. Same depth -> the later touch wins. This keeps 1w on the
+    # confirmed range (live has no framework) while letting the timely
+    # live framework surface on 5m.
+    conf_deepest, conf_touch_ts = _deepest_touch_info(
+        conf_levels, conf_anchor_ts)
+    live_deepest, live_touch_ts = (None, None)
+    if use_live:
+        live_deepest, live_touch_ts = _deepest_touch_info(
+            live_levels, live_anchor_ts)
+    _rank = {"50%": 1, "61.8%": 2, "78.6%": 3}
+    conf_rank = _rank.get(conf_deepest, 0)
+    live_rank = _rank.get(live_deepest, 0)
+    use_live_levels = False
+    if live_deepest is not None and (
+            conf_deepest is None or live_rank > conf_rank
+            or (live_rank == conf_rank and live_touch_ts is not None
+                and conf_touch_ts is not None
+                and live_touch_ts > conf_touch_ts)):
+        use_live_levels = True
+    if use_live_levels:
+        start_price, end_price = live_start, live_end
+        levels = live_levels
+        end_anchor_ts = live_anchor_ts
+        chosen_top, chosen_bottom = eff_top, eff_bottom
+        chosen_top_idx, chosen_bottom_idx = eff_top_idx, eff_bottom_idx
     else:
-        start_price, end_price = eff_bottom, eff_top
-    span = end_price - start_price
-    levels = []
-    for name in LEVEL_NAMES:
-        levels.append({"name": name,
-                       "price": start_price + span * LEVEL_FACTORS[name]})
+        start_price, end_price = conf_start, conf_end
+        levels = conf_levels
+        end_anchor_ts = conf_anchor_ts
+        chosen_top, chosen_bottom = top_run, bottom_run
+        chosen_top_idx, chosen_bottom_idx = top_run_idx, bottom_run_idx
     # midpoint tolerance: half distance to nearest neighbouring level price
+    # (already set by _levels_for; kept here only as a no-op guard)
     prices_sorted = sorted(lv["price"] for lv in levels)
     for lv in levels:
         p = lv["price"]
         neighbours = [q for q in prices_sorted if q != p]
-        lv["tol"] = min(abs(p - q) for q in neighbours) / 2.0 if neighbours else 0.0
+        if "tol" not in lv:
+            lv["tol"] = min(abs(p - q) for q in neighbours) / 2.0 if neighbours else 0.0
     # Expected rebound profit % for the three focus levels (Liu 2026-12-03):
     #   MAX = to the final boundary 23.6% (largest space, same for all three)
     #   MIN = to the first rebound target (78.6%->50%, 61.8%->38.2%,
@@ -1235,6 +1317,10 @@ def compute_fib(bars, tf):
                                     else None)
     result.update({
         "status": "ok",
+        "top": chosen_top, "bottom": chosen_bottom,
+        "top_run_index": chosen_top_idx,
+        "bottom_run_index": chosen_bottom_idx,
+        "end_anchor_ts": end_anchor_ts,
         "start_price": start_price, "end_price": end_price,
         "levels": levels,
         "price": bars[-1]["close"],

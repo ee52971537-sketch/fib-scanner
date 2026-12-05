@@ -27,6 +27,18 @@ if ($action === 'setsource') {
         exit;
     }
     $req['coin'] = $coin;
+} elseif ($action === 'setmodes') {
+    // Pause switches for the two framework modes (Liu 2026-12-05):
+    // live/confirmed are 0 (paused) or 1 (compute). apply_settings.py
+    // writes modes.json; the scanner reads it fresh every cycle.
+    $live = isset($_REQUEST['live']) ? (string)$_REQUEST['live'] : '';
+    $conf = isset($_REQUEST['confirmed']) ? (string)$_REQUEST['confirmed'] : '';
+    if (($live !== '0' && $live !== '1') || ($conf !== '0' && $conf !== '1')) {
+        echo json_encode(['status' => 'failed', 'error' => 'bad modes']);
+        exit;
+    }
+    $req['live'] = (int)$live;
+    $req['confirmed'] = (int)$conf;
 } else {
     echo json_encode(['status' => 'failed', 'error' => 'bad action']);
     exit;

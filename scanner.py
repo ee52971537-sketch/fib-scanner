@@ -1115,13 +1115,82 @@ def compute_fib(bars, tf):
     if top_run_idx >= 0 and bottom_run_idx >= 0:
         end_anchor_ts = max(bars[top_run_idx]["ts"],
                             bars[bottom_run_idx]["ts"])
+    # ---- Live range (real-time, unconfirmed) — added 2026-12-05 ----
+    # The confirmed range only switches on a 50-bar swing confirmation,
+    # so price can touch a level of the NEW range before the new extreme
+    # is confirmed (BTC 5m 2026-12-05: touched 78.6% @ 45381 at 13:20,
+    # low 43039 not confirmed until 14:05; scanner was still on the old
+    # range [46079, 41540] at 13:25 and missed the framework until
+    # 14:10). The live range uses the current run extreme plus the
+    # unconfirmed extreme of the ongoing retracement:
+    #   state 0 (down from high): live_top = top_run,
+    #     live_bottom = lowest low since top_run_idx.
+    #   state 1 (up from low): live_bottom = bottom_run,
+    #     live_top = top_run (NOT the highest high since the bottom —
+    #     that is only a retracement high; see NOTE below).
+    # The framework is detected on the live range so it appears at the
+    # touch (13:25 scan), not at confirmation (14:10). Once confirmed,
+    # the live range equals the confirmed range and the framework is
+    # fixed (seamless). top/bottom below stay the CONFIRMED range (for
+    # reference); levels / start / end / end_anchor use the live range.
+    live_top = None
+    live_bottom = None
+    live_top_idx = -1
+    live_bottom_idx = -1
+    if state == 0 and top_run is not None and top_run_idx >= 0:
+        live_top = top_run
+        live_top_idx = top_run_idx
+        for k in range(top_run_idx, len(bars)):
+            if live_bottom is None or bars[k]["low"] < live_bottom:
+                live_bottom = bars[k]["low"]
+                live_bottom_idx = k
+    elif state == 1 and bottom_run is not None and bottom_run_idx >= 0:
+        # NOTE (2026-12-05, fix to the first live-range draft): the live
+        # top here must be top_run (the swing high), NOT the highest high
+        # since the bottom. The highest high since the bottom is only a
+        # retracement high — lower than the swing high — and using it
+        # shrinks the range to [retracement_high, bottom], which flips
+        # the framework when the state flips (BTC 5m 14:10: live range
+        # became [45238, 43039] and the framework jumped 78.6% -> 50%,
+        # breaking the "seamless after confirmation" requirement).
+        # top_run already extends on every new high (h > top_run), so it
+        # is the running max high; taking max() with the since-bottom
+        # high is a no-op in practice but keeps the intent explicit.
+        live_bottom = bottom_run
+        live_bottom_idx = bottom_run_idx
+        live_top = top_run
+        live_top_idx = top_run_idx
+        for k in range(bottom_run_idx, len(bars)):
+            if bars[k]["high"] > live_top:
+                live_top = bars[k]["high"]
+                live_top_idx = k
+    # Effective range for Fib levels / framework: live range if valid
+    # (exists and span > 0), else the confirmed range. When the live
+    # range equals the confirmed range the result is identical, so
+    # behaviour is unchanged in that case.
+    use_live = (live_top is not None and live_bottom is not None
+                and live_top != live_bottom)
+    if use_live:
+        eff_top, eff_bottom = live_top, live_bottom
+        eff_top_idx, eff_bottom_idx = live_top_idx, live_bottom_idx
+    else:
+        eff_top, eff_bottom = top_run, bottom_run
+        eff_top_idx, eff_bottom_idx = top_run_idx, bottom_run_idx
+    eff_end_anchor_ts = None
+    if eff_top_idx >= 0 and eff_bottom_idx >= 0:
+        eff_end_anchor_ts = max(bars[eff_top_idx]["ts"],
+                                bars[eff_bottom_idx]["ts"])
     result.update({
         "top": top_run, "bottom": bottom_run,
         "top_run_index": top_run_idx, "bottom_run_index": bottom_run_idx,
-        "end_anchor_ts": end_anchor_ts,
+        "end_anchor_ts": eff_end_anchor_ts,
         "swing_id": str(last_flip_ts) if last_flip_ts is not None else None,
         "last_flip_kind": last_flip_kind,
         "state": state,
+        "live_top": live_top, "live_bottom": live_bottom,
+        "live_top_index": live_top_idx,
+        "live_bottom_index": live_bottom_idx,
+        "live_range": bool(use_live),
     })
     if not (saw_top_flip and saw_bottom_flip):
         result["reason"] = ("missing flip in window: top=%s bottom=%s"
@@ -1131,10 +1200,12 @@ def compute_fib(bars, tf):
         result["reason"] = "top/bottom run not set"
         return result
     # two anchors: start = earliest-in-time history point, end = diagonal opposite
-    if top_run_idx <= bottom_run_idx:
-        start_price, end_price = top_run, bottom_run
+    # (computed on the EFFECTIVE (live) range so the framework is the
+    # live-range framework; top/bottom above stay confirmed for reference)
+    if eff_top_idx <= eff_bottom_idx:
+        start_price, end_price = eff_top, eff_bottom
     else:
-        start_price, end_price = bottom_run, top_run
+        start_price, end_price = eff_bottom, eff_top
     span = end_price - start_price
     levels = []
     for name in LEVEL_NAMES:

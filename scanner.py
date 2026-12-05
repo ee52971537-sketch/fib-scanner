@@ -299,6 +299,21 @@ def load_datasource(base_dir):
     return DEFAULT_SOURCE
 
 
+def load_modes(base_dir):
+    """Framework modes enabled for computation (Liu 2026-12-05 pause
+    feature). modes.json {"live": bool, "confirmed": bool}; missing or
+    invalid -> both True. Read fresh every cycle, like datasource.json.
+    Written by the dashboard's pause checkboxes via the setmodes action.
+    A paused mode is never computed (saves server load) and its
+    snapshot fields are null; the chosen framework falls back to the
+    other mode, or to nothing when both are paused."""
+    cfg = load_json(os.path.join(base_dir, "modes.json"), None)
+    if isinstance(cfg, dict):
+        return {"live": bool(cfg.get("live", True)),
+                "confirmed": bool(cfg.get("confirmed", True))}
+    return {"live": True, "confirmed": True}
+
+
 # ---------------------------------------------------------------- per-source watchlists
 # Watchlists are PER SOURCE (Liu 2026-12-04: "能不能分好类呀？该接口只对
 # 应该接口里的内容。A股里没有这些"): switching to A-shares must not keep
@@ -1035,11 +1050,16 @@ def aggregate_bars(source_bars, period_ms):
 
 # ---------------------------------------------------------------- Fib core
 
-def compute_fib(bars, tf):
+def compute_fib(bars, tf, modes=None):
     """Swing state machine (lookback 50), faithful to wrun-fib-v26-final.txt
     lines 917-944 — the contract (§1) names wrun as the authority where its
     own text is ambiguous, and the repeated-confirmation case is exactly
     such a case:
+    modes: {"live": bool, "confirmed": bool} — paused modes never win
+    the chosen range (Liu 2026-12-05 pause feature); None -> both on.
+    With one mode paused the chosen range is the other mode's; with both
+    paused the chosen range is still computed (levels only) but the
+    caller skips building any framework from it.
     - at bar i>=50, candidate j=i-50: high[j] > max(high[i-49..i]) -> state 0,
       low[j] < min(low[i-49..i]) -> state 1; high checked first (if/elif).
     - topRun/bottomRun are reset ONLY on a state TRANSITION (1->0 sets
@@ -1057,6 +1077,8 @@ def compute_fib(bars, tf):
     use end_anchor_ts, NOT swing_id (see swing_state_from_bars).
     Returns dict with status ok|warming_up (+ levels)."""
     result = {"tf": tf, "status": "warming_up", "bars": len(bars)}
+    if modes is None:
+        modes = {"live": True, "confirmed": True}
     if len(bars) < MIN_BARS:
         result["reason"] = "only %d bars (< %d)" % (len(bars), MIN_BARS)
         return result
@@ -1270,6 +1292,13 @@ def compute_fib(bars, tf):
         live_deepest, live_touch_ts = _deepest_touch_info(
             live_levels, live_anchor_ts)
     _rank = {"50%": 1, "61.8%": 2, "78.6%": 3}
+    # Pause (Liu 2026-12-05): a paused mode never wins the chosen range —
+    # its framework is treated as absent, so the choice falls through to
+    # the other mode (or the confirmed default when neither has one).
+    if not modes.get("live", True):
+        live_deepest = None
+    if not modes.get("confirmed", True):
+        conf_deepest = None
     conf_rank = _rank.get(conf_deepest, 0)
     live_rank = _rank.get(live_deepest, 0)
     use_live_levels = False
@@ -1754,6 +1783,10 @@ def run_cycle(base_dir, dry_run=False, log=True):
     # from datasource.json (the dashboard's set-source action writes it).
     source_id = load_datasource(base_dir)
     adapter = get_adapter(source_id)
+    # Framework modes enabled this cycle (Liu 2026-12-05 pause feature):
+    # modes.json, written by the dashboard's pause checkboxes via the
+    # setmodes action. A paused mode is not computed at all.
+    modes = load_modes(base_dir)
 
     # Per-source watchlist (Liu 2026-12-04): this cycle scans ONLY the
     # active source's symbols. An empty list means an empty board for
@@ -1866,7 +1899,7 @@ def run_cycle(base_dir, dry_run=False, log=True):
                             bars = native_cache[tf]
                     # Fib keeps its 300-bar window (frameworks unchanged);
                     # the osc below uses the full fetched history.
-                    fib = compute_fib(bars[-FIB_WINDOW:], tf)
+                    fib = compute_fib(bars[-FIB_WINDOW:], tf, modes)
                     tf_entry["bars"] = len(bars)
                     # ---- 白线+月湾 snapshot (Liu 2026-12-04, v4 demo
                     # approved '算是可以') ----
@@ -1911,7 +1944,13 @@ def run_cycle(base_dir, dry_run=False, log=True):
                         # recovered (backfilled, not re-alerted).
                         swing_key = "%s|%s" % (symbol, tf)
                         persisted = swing_opps.get(swing_key)
-                        recon = swing_state_from_bars(bars, fib, base_dir)
+                        # Pause (Liu 2026-12-05): with BOTH modes paused
+                        # there is no chosen framework at all — skip the
+                        # reconstruction (and its alerts) for this tf.
+                        recon = (swing_state_from_bars(bars, fib, base_dir)
+                                 if (modes.get("live", True)
+                                     or modes.get("confirmed", True))
+                                 else None)
                         swing_rec = None
                         if recon is not None:
                             lvl_price = {l["name"]: l["price"]
@@ -2171,6 +2210,9 @@ def run_cycle(base_dir, dry_run=False, log=True):
                         # frameworks so the page can switch without
                         # refetching. The chosen `swing` above stays the
                         # live-preference one (alerts + backward compat).
+                        # Pause (Liu 2026-12-05): a paused mode is not
+                        # computed — its snapshot fields are null, so the
+                        # dashboard can tell "paused" from "no framework".
                         try:
                             _fib_c = {"status": "ok",
                                       "levels": fib.get("levels_confirmed")
@@ -2186,18 +2228,32 @@ def run_cycle(base_dir, dry_run=False, log=True):
                                           "end_anchor_live"),
                                       "swing_id": fib.get("swing_id"),
                                       "price": fib.get("price")}
-                            tf_entry["swing_confirmed"] = _mode_swing(
-                                bars, _fib_c, base_dir, generated_at)
-                            tf_entry["swing_live"] = _mode_swing(
-                                bars, _fib_l, base_dir, generated_at)
-                            tf_entry["levels_confirmed"] = _fib_c["levels"]
-                            tf_entry["levels_live"] = _fib_l["levels"]
-                            tf_entry["top_confirmed"] = fib.get(
-                                "top_confirmed")
-                            tf_entry["bottom_confirmed"] = fib.get(
-                                "bottom_confirmed")
-                            tf_entry["top_live"] = fib.get("top_live")
-                            tf_entry["bottom_live"] = fib.get("bottom_live")
+                            if modes.get("confirmed", True):
+                                tf_entry["swing_confirmed"] = _mode_swing(
+                                    bars, _fib_c, base_dir, generated_at)
+                                tf_entry["levels_confirmed"] = (
+                                    _fib_c["levels"])
+                                tf_entry["top_confirmed"] = fib.get(
+                                    "top_confirmed")
+                                tf_entry["bottom_confirmed"] = fib.get(
+                                    "bottom_confirmed")
+                            else:
+                                tf_entry["swing_confirmed"] = None
+                                tf_entry["levels_confirmed"] = None
+                                tf_entry["top_confirmed"] = None
+                                tf_entry["bottom_confirmed"] = None
+                            if modes.get("live", True):
+                                tf_entry["swing_live"] = _mode_swing(
+                                    bars, _fib_l, base_dir, generated_at)
+                                tf_entry["levels_live"] = _fib_l["levels"]
+                                tf_entry["top_live"] = fib.get("top_live")
+                                tf_entry["bottom_live"] = fib.get(
+                                    "bottom_live")
+                            else:
+                                tf_entry["swing_live"] = None
+                                tf_entry["levels_live"] = None
+                                tf_entry["top_live"] = None
+                                tf_entry["bottom_live"] = None
                         except Exception as e:
                             emit("WARN modeswing %s %s: %s"
                                  % (symbol, tf, e))
@@ -2296,13 +2352,18 @@ def run_cycle(base_dir, dry_run=False, log=True):
         # can switch them with the mode. A timeframe with no framework
         # in that mode simply does not count (no fallback to the chosen
         # swing — that would show a framework the mode does not have).
+        # Pause (Liu 2026-12-05): a paused mode's judgment is null.
         try:
             _tfs_live = [{**t, "swing": t.get("swing_live")}
                          for t in sym_entry["timeframes"]]
             _tfs_conf = [{**t, "swing": t.get("swing_confirmed")}
                          for t in sym_entry["timeframes"]]
-            sym_entry["judgment_live"] = compute_judgment(_tfs_live)
-            sym_entry["judgment_confirmed"] = compute_judgment(_tfs_conf)
+            sym_entry["judgment_live"] = (
+                compute_judgment(_tfs_live)
+                if modes.get("live", True) else None)
+            sym_entry["judgment_confirmed"] = (
+                compute_judgment(_tfs_conf)
+                if modes.get("confirmed", True) else None)
         except Exception:
             sym_entry["judgment_live"] = None
             sym_entry["judgment_confirmed"] = None
@@ -2328,6 +2389,7 @@ def run_cycle(base_dir, dry_run=False, log=True):
                        "exchange": adapter["exchange"],
                        "instrument_type": adapter["instrument_type"],
                        "display_name": adapter["display_name"]},
+        "modes": modes,
         "symbols": symbols_out,
         "opportunities": all_opps,
     }

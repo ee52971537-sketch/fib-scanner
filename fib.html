@@ -31,6 +31,9 @@ h1 { font-size: 18px; margin: 0; }
 .meta .err { color: var(--red); }
 .settings { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; max-width: 1100px; margin: 10px auto 0; font-size: 13px; }
 #source-select, #mode-select { min-height: 32px; padding: 4px 8px; border-radius: 6px; border: 1px solid var(--border); background: var(--surface); color: var(--text); cursor: pointer; font-size: 14px; }
+.pause { display: flex; gap: 10px; align-items: center; }
+.pause label { display: flex; gap: 4px; align-items: center; cursor: pointer; white-space: nowrap; }
+.pause input { width: 15px; height: 15px; cursor: pointer; }
 #coin-select { min-height: 32px; padding: 4px 8px; border-radius: 6px; border: 1px solid var(--border); background: var(--surface); color: var(--text); cursor: pointer; font-size: 14px; max-width: 150px; }
 .coin-add { display: flex; gap: 6px; align-items: center; margin-left: auto; }
 .coin-add input { width: 90px; min-height: 32px; padding: 4px 8px; border-radius: 6px; border: 1px solid var(--border); background: var(--surface); color: var(--text); font-size: 13px; text-transform: uppercase; }
@@ -93,6 +96,7 @@ footer { max-width: 1100px; margin: 0 auto; padding: 0 16px 24px; font-size: 12p
       <option value="live">实时（比图表快）</option>
       <option value="confirmed">确认（跟图表同步）</option>
     </select>
+    <span class="pause"><label><input type="checkbox" id="ck-live" checked> 实时</label><label><input type="checkbox" id="ck-conf" checked> 确认</label></span>
     <span>定位</span>
     <select id="coin-select">
       <option value="">选币种…</option>
@@ -335,6 +339,17 @@ function modeJudgment(symEntry) {
   }
   return symEntry.judgment;
 }
+// Pause (Liu 2026-12-05): the scanner skips a paused mode entirely
+// (modes.json via setmodes) and writes null for its fields. snap.modes
+// carries the flags; old snapshots without it mean both enabled.
+function snapModes() {
+  var m = currentSnap && currentSnap.modes;
+  if (!m) return { live: true, confirmed: true };
+  return { live: m.live !== false, confirmed: m.confirmed !== false };
+}
+function isModePaused(mode) {
+  return !snapModes()[mode];
+}
 
 function tfCardHtml(symbol, tfEntry) {
   var tf = tfEntry.tf;
@@ -352,6 +367,8 @@ function tfCardHtml(symbol, tfEntry) {
   } else if (tfEntry.status && tfEntry.status !== "ok") {
     inner += '<div class="tf-empty">数据异常</div>';
     if (tfEntry.reason) inner += '<div class="tf-note">' + esc(tfEntry.reason) + "</div>";
+  } else if (isModePaused(currentMode)) {
+    inner += '<div class="tf-empty">该模式已暂停</div>';
   } else if (!sw) {
     inner += '<div class="tf-empty">暂无框架</div>';
   } else {
@@ -362,9 +379,12 @@ function tfCardHtml(symbol, tfEntry) {
       : "未触碰") + "</div>";
     inner += svgPathChart({ path: sw.path, levels: modeLevels(tfEntry), deepest_level: sw.deepest_level,
       deepest_level_price: sw.deepest_level_price, farthest_level_price: sw.farthest_level_price });
-    // 震荡器状态行与区间无关（同一批 K 线算的），模式切换时保留：
-    // 模式框架本身没有 osc_status 时，用选中框架的。
-    var osc = sw.osc_status || (tfEntry.swing && tfEntry.swing.osc_status);
+  }
+  // 震荡波状态行与区间无关（同一批 K 线算的），模式切换和暂停时都保留：
+  // 模式框架本身没有 osc_status 时，用选中框架的。两套都暂停时快照里
+  // 没有 osc 数据，自然不显示。
+  if (tfEntry.status === "ok") {
+    var osc = (sw && sw.osc_status) || (tfEntry.swing && tfEntry.swing.osc_status);
     if (osc) inner += oscRowHtml(osc);
   }
   if (tfEntry.radius_keltner) inner += rkSnapshotHtml(tfEntry.radius_keltner);
@@ -375,6 +395,10 @@ function trendWord(tr) {
   return tr === "down" ? "下降" : tr === "up" ? "上升" : "未定";
 }
 function judgmentHtml(symEntry) {
+  if (isModePaused(currentMode)) {
+    return '<div class="judge"><div class="judge-title">综合判断</div>' +
+      '<div class="judge-line">该模式已暂停</div></div>';
+  }
   var j = modeJudgment(symEntry);
   if (!j) return "";
   function tfList(list) {
@@ -422,6 +446,11 @@ function renderSnapshot(snap) {
   if (sel && cur) sel.value = cur;
   var modeSel = document.getElementById("mode-select");
   if (modeSel) modeSel.value = currentMode;
+  var modes = snap.modes || { live: true, confirmed: true };
+  var ckL = document.getElementById("ck-live");
+  if (ckL) ckL.checked = modes.live !== false;
+  var ckC = document.getElementById("ck-conf");
+  if (ckC) ckC.checked = modes.confirmed !== false;
   var coinSel = document.getElementById("coin-select");
   if (coinSel) {
     var opts = '<option value="">选币种…</option>' + symbols.map(function (s) {
@@ -594,6 +623,13 @@ document.getElementById("mode-select").addEventListener("change", function (e) {
   try { localStorage.setItem("fib-mode", currentMode); } catch (err) { /* ignore */ }
   if (currentSnap) renderSnapshot(currentSnap);
 });
+function setModes() {
+  var live = document.getElementById("ck-live").checked ? 1 : 0;
+  var conf = document.getElementById("ck-conf").checked ? 1 : 0;
+  callSettings({ action: "setmodes", live: live, confirmed: conf }, "模式已更新。");
+}
+document.getElementById("ck-live").addEventListener("change", setModes);
+document.getElementById("ck-conf").addEventListener("change", setModes);
 document.getElementById("coin-select").addEventListener("change", function (e) {
   var sym = e.target.value;
   if (!sym) return;

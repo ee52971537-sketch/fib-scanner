@@ -51,8 +51,9 @@ main { padding: 12px 16px 32px; max-width: 1100px; margin: 0 auto; }
 .judge-line { font-size: 14px; line-height: 1.7; }
 .tf-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(300px, 1fr)); gap: 10px; }
 @media (max-width: 360px) { .tf-grid { grid-template-columns: 1fr; } }
-.tf-card { border: 1px solid var(--border-soft); border-radius: 8px; padding: 10px 12px; background: var(--surface); }
+.tf-card { border: 1px solid #5f6368; border-radius: 8px; padding: 10px 12px; background: var(--surface); }
 .tf-name { font-size: 13px; font-weight: 700; color: var(--muted); margin-bottom: 6px; display: flex; justify-content: space-between; align-items: center; }
+.tf-sym { flex: 1; text-align: center; }
 .tf-trend { font-size: 13px; font-weight: 700; }
 .tf-trend.up { color: #188038; }
 .tf-trend.down { color: #d93025; }
@@ -290,7 +291,7 @@ function rkSnapshotHtml(rk) {
   return '<div class="rk-label">白线 · 月湾' + (durText ? " · " + durText : "") + "</div>" + s;
 }
 
-function tfCardHtml(tfEntry) {
+function tfCardHtml(symbol, tfEntry) {
   var tf = tfEntry.tf;
   var ftrend = null;
   if (tfEntry.swing && tfEntry.swing.max_target != null && tfEntry.swing.deepest_level_price != null) {
@@ -298,7 +299,7 @@ function tfCardHtml(tfEntry) {
       : tfEntry.swing.max_target < tfEntry.swing.deepest_level_price ? "down" : null;
   }
   var trendBadge = ftrend ? '<span class="tf-trend ' + ftrend + '">' + (ftrend === "up" ? "上升" : "下降") + "</span>" : "";
-  var inner = '<div class="tf-name"><span>' + esc(tf) + "</span>" + trendBadge + "</div>";
+  var inner = '<div class="tf-name"><span>' + esc(tf) + '</span><span class="tf-sym">' + esc(symbol) + "</span>" + trendBadge + "</div>";
   if (tfEntry.status === "warming_up") {
     inner += '<div class="tf-empty">摆动未确认</div>';
     if (tfEntry.reason) inner += '<div class="tf-note">' + esc(tfEntry.reason) + "</div>";
@@ -348,7 +349,7 @@ function coinSectionHtml(symEntry) {
   if (symEntry.status && symEntry.status !== "ok") {
     return '<section class="coin" id="coin-' + esc(symEntry.symbol) + '">' + head + '<div class="coin-err">该币种数据异常，下轮扫描后恢复。</div></section>';
   }
-  var cards = (symEntry.timeframes || []).map(tfCardHtml).join("");
+  var cards = (symEntry.timeframes || []).map(function (t) { return tfCardHtml(symEntry.symbol, t); }).join("");
   return '<section class="coin" id="coin-' + esc(symEntry.symbol) + '">' + head + judgmentHtml(symEntry) + '<div class="tf-grid">' + cards + "</div></section>";
 }
 

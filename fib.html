@@ -30,7 +30,7 @@ h1 { font-size: 18px; margin: 0; }
 .meta span { margin-right: 12px; }
 .meta .err { color: var(--red); }
 .settings { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; max-width: 1100px; margin: 10px auto 0; font-size: 13px; }
-#source-select { min-height: 32px; padding: 4px 8px; border-radius: 6px; border: 1px solid var(--border); background: var(--surface); color: var(--text); cursor: pointer; font-size: 14px; }
+#source-select, #mode-select { min-height: 32px; padding: 4px 8px; border-radius: 6px; border: 1px solid var(--border); background: var(--surface); color: var(--text); cursor: pointer; font-size: 14px; }
 #coin-select { min-height: 32px; padding: 4px 8px; border-radius: 6px; border: 1px solid var(--border); background: var(--surface); color: var(--text); cursor: pointer; font-size: 14px; max-width: 150px; }
 .coin-add { display: flex; gap: 6px; align-items: center; margin-left: auto; }
 .coin-add input { width: 90px; min-height: 32px; padding: 4px 8px; border-radius: 6px; border: 1px solid var(--border); background: var(--surface); color: var(--text); font-size: 13px; text-transform: uppercase; }
@@ -87,6 +87,11 @@ footer { max-width: 1100px; margin: 0 auto; padding: 0 16px 24px; font-size: 12p
       <option value="binance-spot">Binance 现货</option>
       <option value="us-stock">美股</option>
       <option value="cn-stock">A股</option>
+    </select>
+    <span>模式</span>
+    <select id="mode-select">
+      <option value="live">实时（比图表快）</option>
+      <option value="confirmed">确认（跟图表同步）</option>
     </select>
     <span>定位</span>
     <select id="coin-select">
@@ -291,12 +296,53 @@ function rkSnapshotHtml(rk) {
   return '<div class="rk-label">白线 · 月湾' + (durText ? " · " + durText : "") + "</div>" + s;
 }
 
+// 模式切换 (Liu 2026-12-05): 实时 vs 确认。
+// 实时 = 当前行为（live-preference 选中框架，比图表快）；
+// 确认 = 只看确认区间框架（跟图表同步）。
+// 实时模式直接用快照里已有的 swing/levels/judgment（即选中框架），
+// 这样默认模式和改动前完全一致（例如 BTC 1w：纯实时区间没有框架，
+// 选中框架是确认的 78.6%——如果实时模式用 swing_live，那个框架会
+// 消失）。swing_live 仍写进快照，供以后参考。
+// 确认模式用 swing_confirmed / levels_confirmed / judgment_confirmed；
+// 旧快照没有这些字段时回退到选中框架。
+var currentMode = "live";
+try {
+  var _savedMode = localStorage.getItem("fib-mode");
+  if (_savedMode === "live" || _savedMode === "confirmed") currentMode = _savedMode;
+} catch (e) { /* private mode etc. — keep default */ }
+var currentSnap = null;
+function hasModeData(tfEntry) {
+  return ("swing_confirmed" in tfEntry) || ("swing_live" in tfEntry);
+}
+function modeSwing(tfEntry) {
+  if (currentMode === "confirmed") {
+    if (!hasModeData(tfEntry)) return tfEntry.swing;
+    return tfEntry.swing_confirmed || null;
+  }
+  return tfEntry.swing;
+}
+function modeLevels(tfEntry) {
+  if (currentMode === "confirmed") {
+    if (!hasModeData(tfEntry)) return tfEntry.levels || [];
+    return tfEntry.levels_confirmed || tfEntry.levels || [];
+  }
+  return tfEntry.levels || [];
+}
+function modeJudgment(symEntry) {
+  if (currentMode === "confirmed") {
+    if ("judgment_confirmed" in symEntry) return symEntry.judgment_confirmed;
+    return symEntry.judgment;
+  }
+  return symEntry.judgment;
+}
+
 function tfCardHtml(symbol, tfEntry) {
   var tf = tfEntry.tf;
+  var sw = modeSwing(tfEntry);
   var ftrend = null;
-  if (tfEntry.swing && tfEntry.swing.max_target != null && tfEntry.swing.deepest_level_price != null) {
-    ftrend = tfEntry.swing.max_target > tfEntry.swing.deepest_level_price ? "up"
-      : tfEntry.swing.max_target < tfEntry.swing.deepest_level_price ? "down" : null;
+  if (sw && sw.max_target != null && sw.deepest_level_price != null) {
+    ftrend = sw.max_target > sw.deepest_level_price ? "up"
+      : sw.max_target < sw.deepest_level_price ? "down" : null;
   }
   var trendBadge = ftrend ? '<span class="tf-trend ' + ftrend + '">' + (ftrend === "up" ? "上升" : "下降") + "</span>" : "";
   var inner = '<div class="tf-name"><span>' + esc(tf) + '</span><span class="tf-sym">' + esc(symbol) + "</span>" + trendBadge + "</div>";
@@ -306,18 +352,20 @@ function tfCardHtml(symbol, tfEntry) {
   } else if (tfEntry.status && tfEntry.status !== "ok") {
     inner += '<div class="tf-empty">数据异常</div>';
     if (tfEntry.reason) inner += '<div class="tf-note">' + esc(tfEntry.reason) + "</div>";
-  } else if (!tfEntry.swing) {
+  } else if (!sw) {
     inner += '<div class="tf-empty">暂无框架</div>';
   } else {
-    var sw = tfEntry.swing;
     inner += '<div class="fw-line">框架 <b>' + esc(sw.deepest_level) + "</b> · " + fmtPrice(sw.deepest_level_price) + "</div>";
     inner += '<div class="profit">盈利 最大 ' + fmtPct(sw.profit_max_pct) + " · 最小 " + fmtPct(sw.profit_min_pct) + "</div>";
     inner += '<div class="touch">' + (sw.framework_touched
       ? "已触碰 ×" + sw.framework_touch_count + "次"
       : "未触碰") + "</div>";
-    inner += svgPathChart({ path: sw.path, levels: tfEntry.levels || [], deepest_level: sw.deepest_level,
+    inner += svgPathChart({ path: sw.path, levels: modeLevels(tfEntry), deepest_level: sw.deepest_level,
       deepest_level_price: sw.deepest_level_price, farthest_level_price: sw.farthest_level_price });
-    if (sw.osc_status) inner += oscRowHtml(sw.osc_status);
+    // 震荡器状态行与区间无关（同一批 K 线算的），模式切换时保留：
+    // 模式框架本身没有 osc_status 时，用选中框架的。
+    var osc = sw.osc_status || (tfEntry.swing && tfEntry.swing.osc_status);
+    if (osc) inner += oscRowHtml(osc);
   }
   if (tfEntry.radius_keltner) inner += rkSnapshotHtml(tfEntry.radius_keltner);
   return '<div class="tf-card">' + inner + "</div>";
@@ -327,7 +375,7 @@ function trendWord(tr) {
   return tr === "down" ? "下降" : tr === "up" ? "上升" : "未定";
 }
 function judgmentHtml(symEntry) {
-  var j = symEntry.judgment;
+  var j = modeJudgment(symEntry);
   if (!j) return "";
   function tfList(list) {
     return list && list.length ? "（" + list.map(esc).join("、") + "）" : "";
@@ -354,6 +402,7 @@ function coinSectionHtml(symEntry) {
 }
 
 function renderSnapshot(snap) {
+  currentSnap = snap;
   var board = document.getElementById("board");
   var symbols = snap.symbols || [];
   if (!symbols.length) {
@@ -371,6 +420,8 @@ function renderSnapshot(snap) {
   var cur = ds.source || "";
   var sel = document.getElementById("source-select");
   if (sel && cur) sel.value = cur;
+  var modeSel = document.getElementById("mode-select");
+  if (modeSel) modeSel.value = currentMode;
   var coinSel = document.getElementById("coin-select");
   if (coinSel) {
     var opts = '<option value="">选币种…</option>' + symbols.map(function (s) {
@@ -537,6 +588,11 @@ function removeCoin(coin) {
 }
 document.getElementById("source-select").addEventListener("change", function (e) {
   setSource(e.target.value);
+});
+document.getElementById("mode-select").addEventListener("change", function (e) {
+  currentMode = e.target.value === "confirmed" ? "confirmed" : "live";
+  try { localStorage.setItem("fib-mode", currentMode); } catch (err) { /* ignore */ }
+  if (currentSnap) renderSnapshot(currentSnap);
 });
 document.getElementById("coin-select").addEventListener("change", function (e) {
   var sym = e.target.value;

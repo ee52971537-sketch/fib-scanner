@@ -1305,16 +1305,22 @@ def compute_fib(bars, tf):
     #         50%->23.6%, so for 50% min == max).
     # Profit % = |target price - level price| / level price (entry at the
     # level). Reverse convention already applied above; do NOT "correct".
-    price_by_name = {lv["name"]: lv["price"] for lv in levels}
-    p236 = price_by_name["23.6%"]
-    for lv in levels:
-        if lv["name"] in FOCUS_LEVELS:
-            lv["profit_max_pct"] = (abs(p236 - lv["price"]) / lv["price"]
-                                    if lv["price"] else 0.0)
-            first = FIRST_TARGET[lv["name"]]
-            lv["profit_min_pct"] = (abs(price_by_name[first] - lv["price"])
-                                    / lv["price"] if first and lv["price"]
-                                    else None)
+    # Profit % for BOTH ranges' levels (Liu 2026-12-05 mode toggle):
+    # the dashboard can switch between confirmed and live frameworks,
+    # so each range's levels need their own fixed profit values.
+    # `levels` (chosen) is one of conf_levels/live_levels by reference,
+    # so this covers it too.
+    for _lvls in (conf_levels, live_levels):
+        _pb = {lv["name"]: lv["price"] for lv in _lvls}
+        _p236 = _pb["23.6%"]
+        for lv in _lvls:
+            if lv["name"] in FOCUS_LEVELS:
+                lv["profit_max_pct"] = (abs(_p236 - lv["price"]) / lv["price"]
+                                        if lv["price"] else 0.0)
+                first = FIRST_TARGET[lv["name"]]
+                lv["profit_min_pct"] = (abs(_pb[first] - lv["price"])
+                                        / lv["price"] if first and lv["price"]
+                                        else None)
     result.update({
         "status": "ok",
         "top": chosen_top, "bottom": chosen_bottom,
@@ -1325,6 +1331,18 @@ def compute_fib(bars, tf):
         "levels": levels,
         "price": bars[-1]["close"],
         "price_time": iso_from_ts_ms(bars[-1]["ts"]),
+        # Mode toggle (Liu 2026-12-05): both ranges' frameworks.
+        # `levels`/`top`/`bottom` above stay the CHOSEN range (live
+        # preference, unchanged); the per-mode fields let the dashboard
+        # switch without refetching.
+        "levels_confirmed": conf_levels,
+        "levels_live": live_levels,
+        "top_confirmed": top_run, "bottom_confirmed": bottom_run,
+        "top_live": eff_top, "bottom_live": eff_bottom,
+        "start_confirmed": conf_start, "end_confirmed": conf_end,
+        "start_live": live_start, "end_live": live_end,
+        "end_anchor_confirmed": conf_anchor_ts,
+        "end_anchor_live": live_anchor_ts,
     })
     return result
 
@@ -1583,6 +1601,61 @@ def swing_state_from_bars(bars, fib, base_dir=None):
         "max_target": p236,
         "leg_start_time": (iso_from_ts_ms(leg_start_ts)
                            if leg_start_ts else None),
+    }
+
+
+def _mode_swing(bars, fib_mode, base_dir, generated_at):
+    """Display-only framework for one mode (confirmed or live).
+
+    Reuses swing_state_from_bars on a mode-specific fib dict (that
+    mode's levels + end anchor), then builds the same display fields
+    as the chosen swing record (deepest level, profit %, path, ...).
+    No alert state, no osc row — alerts keep using the CHOSEN
+    framework (live preference) and osc is mode-independent.
+    Returns None when the mode's range has no framework.
+    """
+    recon = swing_state_from_bars(bars, fib_mode, base_dir)
+    if recon is None:
+        return None
+    levels = fib_mode["levels"]
+    lvl_price = {lv["name"]: lv["price"] for lv in levels}
+    p236 = lvl_price.get("23.6%")
+    deepest = recon["deepest_level"]
+    touched_now = detect_touches(fib_mode)
+    if deepest in touched_now:
+        touch_price = fib_mode.get("price")
+        touch_time = generated_at
+    else:
+        touch_price = recon["deepest_touch_price"]
+        touch_time = recon["deepest_touch_time"]
+    min_target_name = FIRST_TARGET.get(deepest)
+    min_target = lvl_price.get(min_target_name) if min_target_name else None
+    deepest_lv = next((lv for lv in levels if lv["name"] == deepest), None)
+    if deepest_lv is not None and deepest_lv.get("profit_max_pct") is not None:
+        profit_max = deepest_lv["profit_max_pct"]
+        profit_min = deepest_lv["profit_min_pct"]
+    else:
+        dl_price = lvl_price[deepest]
+        profit_max = (abs(p236 - dl_price) / dl_price if dl_price else 0.0)
+        profit_min = (abs(min_target - dl_price) / dl_price
+                      if min_target is not None and dl_price else None)
+    return {
+        "deepest_level": deepest,
+        "deepest_touch_price": touch_price,
+        "deepest_touch_time": touch_time,
+        "deepest_level_price": lvl_price[deepest],
+        "framework_touched": recon["framework_touched"],
+        "framework_touch_count": recon["framework_touch_count"],
+        "farthest_level": recon["farthest_level"],
+        "farthest_level_price": recon["farthest_level_price"],
+        "movement_desc": recon["movement_desc"],
+        "path": recon["path"],
+        "max_target": p236,
+        "min_target": min_target,
+        "min_target_level": min_target_name,
+        "current_price": fib_mode.get("price"),
+        "profit_max_pct": profit_max,
+        "profit_min_pct": profit_min,
     }
 
 
@@ -2091,6 +2164,43 @@ def run_cycle(base_dir, dry_run=False, log=True):
                                     "last_updated": generated_at,
                                 }
                         tf_entry["swing"] = swing_rec
+                        # ---- mode frameworks (Liu 2026-12-05 mode toggle) ----
+                        # The dashboard has a mode dropdown: 实时 (live,
+                        # faster than the chart) vs 确认 (confirmed,
+                        # synchronized with the chart). Store BOTH
+                        # frameworks so the page can switch without
+                        # refetching. The chosen `swing` above stays the
+                        # live-preference one (alerts + backward compat).
+                        try:
+                            _fib_c = {"status": "ok",
+                                      "levels": fib.get("levels_confirmed")
+                                      or fib["levels"],
+                                      "end_anchor_ts": fib.get(
+                                          "end_anchor_confirmed"),
+                                      "swing_id": fib.get("swing_id"),
+                                      "price": fib.get("price")}
+                            _fib_l = {"status": "ok",
+                                      "levels": fib.get("levels_live")
+                                      or fib["levels"],
+                                      "end_anchor_ts": fib.get(
+                                          "end_anchor_live"),
+                                      "swing_id": fib.get("swing_id"),
+                                      "price": fib.get("price")}
+                            tf_entry["swing_confirmed"] = _mode_swing(
+                                bars, _fib_c, base_dir, generated_at)
+                            tf_entry["swing_live"] = _mode_swing(
+                                bars, _fib_l, base_dir, generated_at)
+                            tf_entry["levels_confirmed"] = _fib_c["levels"]
+                            tf_entry["levels_live"] = _fib_l["levels"]
+                            tf_entry["top_confirmed"] = fib.get(
+                                "top_confirmed")
+                            tf_entry["bottom_confirmed"] = fib.get(
+                                "bottom_confirmed")
+                            tf_entry["top_live"] = fib.get("top_live")
+                            tf_entry["bottom_live"] = fib.get("bottom_live")
+                        except Exception as e:
+                            emit("WARN modeswing %s %s: %s"
+                                 % (symbol, tf, e))
                         # ---- 白线/月湾快照：框架起点蓝点 + 蓝→红时长
                         # (Liu 2026-12-05) ----
                         # Blue dot = framework start (first touch of the
@@ -2181,6 +2291,21 @@ def run_cycle(base_dir, dry_run=False, log=True):
             sym_entry["judgment"] = compute_judgment(sym_entry["timeframes"])
         except Exception:
             sym_entry["judgment"] = None
+        # Mode judgments (Liu 2026-12-05 mode toggle): the same three
+        # lines, computed from each mode's frameworks, so the dashboard
+        # can switch them with the mode. A timeframe with no framework
+        # in that mode simply does not count (no fallback to the chosen
+        # swing — that would show a framework the mode does not have).
+        try:
+            _tfs_live = [{**t, "swing": t.get("swing_live")}
+                         for t in sym_entry["timeframes"]]
+            _tfs_conf = [{**t, "swing": t.get("swing_confirmed")}
+                         for t in sym_entry["timeframes"]]
+            sym_entry["judgment_live"] = compute_judgment(_tfs_live)
+            sym_entry["judgment_confirmed"] = compute_judgment(_tfs_conf)
+        except Exception:
+            sym_entry["judgment_live"] = None
+            sym_entry["judgment_confirmed"] = None
         symbols_out.append(sym_entry)
 
     # Opportunities list REMOVED from the snapshot (Liu 2026-12-03 10:50):

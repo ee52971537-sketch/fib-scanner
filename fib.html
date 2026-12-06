@@ -649,8 +649,44 @@ document.getElementById("board").addEventListener("click", function (e) {
 });
 
 document.getElementById("btn-refresh").addEventListener("click", refreshLive);
-loadSnapshot();
-setInterval(loadSnapshot, 5 * 60 * 1000);
+
+// Long polling: hold one request open on wait_snapshot.php until a newer
+// snapshot is written, then render it and wait again. This keeps a page
+// left open for hours in sync without manual refresh, and recovers on its
+// own after sleep/network drops (a failed wait just retries). The push
+// itself follows the 5-min scan cycle: a new snapshot is produced every
+// 5 min, and the page gets it within seconds of it being written.
+// If the endpoint is unavailable (e.g. wait_snapshot.php not deployed
+// yet), fall back to the old 5-minute re-read for this session.
+var longPollFails = 0;
+function startLongPoll() {
+  var since = (currentSnap && currentSnap.generated_at) || '';
+  fetch('wait_snapshot.php?since=' + encodeURIComponent(since), { cache: 'no-store' })
+    .then(function (r) { if (!r.ok) throw new Error('HTTP ' + r.status); return r.json(); })
+    .then(function (res) {
+      longPollFails = 0;
+      if (res && res.changed === false) {
+        startLongPoll();
+      } else if (res && res.generated_at) {
+        renderSnapshot(res);
+        hasRendered = true;
+        startLongPoll();
+      } else {
+        setTimeout(startLongPoll, 5000);
+      }
+    })
+    .catch(function () {
+      longPollFails++;
+      if (longPollFails >= 3) {
+        // Endpoint unavailable: fall back to the old 5-minute re-read.
+        setInterval(loadSnapshot, 5 * 60 * 1000);
+      } else {
+        setTimeout(startLongPoll, 5000);
+      }
+    });
+}
+
+loadSnapshot().then(startLongPoll);
 </script>
 </body>
 </html>
